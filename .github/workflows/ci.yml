@@ -1,0 +1,58 @@
+name: Build & Verify cu264
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build libcu264.so, libcu264.a, and cu264 CLI (no CUDA Toolkit required)
+        run: |
+          make -j$(nproc)
+          test -f libcu264.so
+          test -f libcu264.a
+          test -x cu264
+          ./cu264 --help >/dev/null 2>&1
+
+      - name: Verify staged install, pkg-config linkage, strict C11 header & CAVLC tables
+        run: |
+          make install DESTDIR=/tmp/cu264-stage PREFIX=/usr
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude -fsyntax-only include/cu264.h
+          cat > /tmp/cu264_link_test.c <<'EOF'
+          #include <cu264.h>
+          int main(void) {
+              Cu264EncConfig cfg;
+              cu264_enc_config_default(&cfg, 1280, 720, 60, 4500);
+              return (cfg.width == 1280 && cfg.height == 720) ? 0 : 1;
+          }
+          EOF
+          PKG_CONFIG_PATH=/tmp/cu264-stage/usr/lib/pkgconfig \
+            gcc -std=c11 -Wall -Wextra -Werror /tmp/cu264_link_test.c \
+            -I/tmp/cu264-stage/usr/include -L/tmp/cu264-stage/usr/lib -lcu264 \
+            -Wl,-rpath,/tmp/cu264-stage/usr/lib -o /tmp/cu264_link_test
+          /tmp/cu264_link_test
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+          src = Path("src/cu264_tables.h").read_text(encoding="utf-8")
+          def verify(name, pairs, reserved=0):
+              ml = max(l for _, l in pairs)
+              kraft = sum(1 << (ml - l) for _, l in pairs)
+              assert kraft == (1 << ml) - reserved, f"{name}: {kraft} != {(1<<ml)-reserved}"
+              seen = []
+              for c, l in sorted(pairs, key=lambda x: x[1]):
+                  b = format(c, f"0{l}b")
+                  for prev in seen:
+                      assert not b.startswith(prev), f"{name}: collision {prev} vs {b}"
+                  seen.append(b)
+          m = re.search(r"g_coeff_token_vlc\[3\]\[17\]\[4\]\s*=\s*\{(.*?)\n\};", src, re.S)
+          for idx, body in re.findall(r"/\* VLC(\d+):.*?\n\s*\{(.*?)\n\s*\}", m.group(1), re.S):
+              pairs = [(int(c, 0), int(l)) for c, l in re.findall(r"\{(0x[0-9a-fA-F]+|\d+),\s*(\d+)\}", body) if int(l) > 0]
+              verify(f"VLC{idx}", pairs, reserved={"0": 2, "1": 2, "2": 1}[idx])
+          print("All CAVLC prefix tables verified cleanly.")
+          EOF

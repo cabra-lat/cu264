@@ -1,0 +1,144 @@
+/*
+ * Shared internal CUDA Driver API loader & host/device ABI structs for cu264.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef CU264_CUDA_H
+#define CU264_CUDA_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* ── Minimal CUDA Driver API ABI (loaded dynamically via dlopen("libcuda.so.1")) ── */
+typedef int CUresult;
+typedef int CUdevice;
+typedef struct CUctx_st *CUcontext;
+typedef struct CUmod_st *CUmodule;
+typedef struct CUfunc_st *CUfunction;
+typedef struct CUstream_st *CUstream;
+typedef struct CUgraph_st *CUgraph;
+typedef struct CUgraphExec_st *CUgraphExec;
+typedef struct CUgraphNode_st *CUgraphNode;
+typedef uint64_t CUdeviceptr;
+
+#define CU264_CTX_BLOCKING_SYNC          0x04u
+#define CU264_STREAM_NON_BLOCKING        0x01u
+#define CU264_STREAM_CAPTURE_THREAD_LOCAL 0x01u
+
+typedef CUresult (*pfn_cuInit)(unsigned int);
+typedef CUresult (*pfn_cuDeviceGetCount)(int *);
+typedef CUresult (*pfn_cuDeviceGet)(CUdevice *, int);
+typedef CUresult (*pfn_cuDeviceGetName)(char *, int, CUdevice);
+typedef CUresult (*pfn_cuCtxCreate)(CUcontext *, unsigned int, CUdevice);
+typedef CUresult (*pfn_cuCtxDestroy)(CUcontext);
+typedef CUresult (*pfn_cuCtxSetCurrent)(CUcontext);
+typedef CUresult (*pfn_cuModuleLoadData)(CUmodule *, const void *);
+typedef CUresult (*pfn_cuModuleUnload)(CUmodule);
+typedef CUresult (*pfn_cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
+typedef CUresult (*pfn_cuStreamCreate)(CUstream *, unsigned int);
+typedef CUresult (*pfn_cuStreamDestroy)(CUstream);
+typedef CUresult (*pfn_cuStreamSynchronize)(CUstream);
+typedef CUresult (*pfn_cuMemAlloc)(CUdeviceptr *, size_t);
+typedef CUresult (*pfn_cuMemFree)(CUdeviceptr);
+typedef CUresult (*pfn_cuMemAllocHost)(void **, size_t);
+typedef CUresult (*pfn_cuMemFreeHost)(void *);
+typedef CUresult (*pfn_cuMemcpyHtoDAsync)(CUdeviceptr, const void *, size_t, CUstream);
+typedef CUresult (*pfn_cuMemcpyDtoHAsync)(void *, CUdeviceptr, size_t, CUstream);
+typedef CUresult (*pfn_cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
+typedef CUresult (*pfn_cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
+typedef CUresult (*pfn_cuMemsetD32Async)(CUdeviceptr, unsigned int, size_t, CUstream);
+typedef CUresult (*pfn_cuLaunchKernel)(
+    CUfunction,
+    unsigned int, unsigned int, unsigned int,
+    unsigned int, unsigned int, unsigned int,
+    unsigned int, CUstream, void **, void **);
+typedef CUresult (*pfn_cuStreamBeginCapture)(CUstream, unsigned int);
+typedef CUresult (*pfn_cuStreamEndCapture)(CUstream, CUgraph *);
+typedef CUresult (*pfn_cuGraphInstantiate)(CUgraphExec *, CUgraph, CUgraphNode *, char *, size_t);
+typedef CUresult (*pfn_cuGraphLaunch)(CUgraphExec, CUstream);
+typedef CUresult (*pfn_cuGraphDestroy)(CUgraph);
+typedef CUresult (*pfn_cuGraphExecDestroy)(CUgraphExec);
+
+typedef struct {
+    void *so;
+    int ready;
+    int has_graphs;
+    pfn_cuInit cuInit;
+    pfn_cuDeviceGetCount cuDeviceGetCount;
+    pfn_cuDeviceGet cuDeviceGet;
+    pfn_cuDeviceGetName cuDeviceGetName;
+    pfn_cuCtxCreate cuCtxCreate_v2;
+    pfn_cuCtxDestroy cuCtxDestroy_v2;
+    pfn_cuCtxSetCurrent cuCtxSetCurrent;
+    pfn_cuModuleLoadData cuModuleLoadData;
+    pfn_cuModuleUnload cuModuleUnload;
+    pfn_cuModuleGetFunction cuModuleGetFunction;
+    pfn_cuStreamCreate cuStreamCreate;
+    pfn_cuStreamDestroy cuStreamDestroy_v2;
+    pfn_cuStreamSynchronize cuStreamSynchronize;
+    pfn_cuMemAlloc cuMemAlloc_v2;
+    pfn_cuMemFree cuMemFree_v2;
+    pfn_cuMemAllocHost cuMemAllocHost_v2;
+    pfn_cuMemFreeHost cuMemFreeHost;
+    pfn_cuMemcpyHtoDAsync cuMemcpyHtoDAsync_v2;
+    pfn_cuMemcpyDtoHAsync cuMemcpyDtoHAsync_v2;
+    pfn_cuMemcpyDtoDAsync cuMemcpyDtoDAsync_v2;
+    pfn_cuMemsetD8Async cuMemsetD8Async;
+    pfn_cuMemsetD32Async cuMemsetD32Async;
+    pfn_cuLaunchKernel cuLaunchKernel;
+    pfn_cuStreamBeginCapture cuStreamBeginCapture_v2;
+    pfn_cuStreamEndCapture cuStreamEndCapture;
+    pfn_cuGraphInstantiate cuGraphInstantiate_v2;
+    pfn_cuGraphLaunch cuGraphLaunch;
+    pfn_cuGraphDestroy cuGraphDestroy;
+    pfn_cuGraphExecDestroy cuGraphExecDestroy;
+} Cu264CudaApi;
+
+extern Cu264CudaApi g_cu264_cu;
+
+int cu264_load_cuda(void);
+const char *cu264_get_ptx(void);
+double cu264_mono_ms(void);
+
+/* ── Host <-> CUDA Device ABI Structs (must match cu264_kernels.cu bit-for-bit) ── */
+
+typedef struct {
+    int16_t  mvx;          /* quarter-pel */
+    int16_t  mvy;          /* quarter-pel */
+    uint8_t  is_intra;     /* 0=Inter, 1=Intra I_16x16, 2=Intra I_4x4 */
+    uint8_t  mb_mode;      /* Inter: 0=P_16x16, 1=P_16x8, 2=P_8x16; I_16x16: 0=V, 1=H, 2=DC, 3=Plane */
+    uint8_t  chroma_mode;  /* 0=DC, 1=H, 2=V, 3=Plane */
+    uint8_t  cbp_luma;     /* 4-bit quadrant mask (0 or 15 for I_16x16) */
+    uint8_t  cbp_chroma;   /* 0=none, 1=DC only, 2=DC+AC */
+    uint8_t  qp;           /* per-MB luma QP (adaptive quantization) */
+    uint16_t luma_nz_mask; /* bits 0..15 (H.264 Z-order 4x4 block non-zero coeffs, for deblock) */
+    uint32_t block_mask;   /* bits 0..15: Y AC/4x4, 16..19: Cb AC, 20..23: Cr AC, 24: Y_DC, 25: Cb_DC, 26: Cr_DC */
+    uint32_t coeff_offset; /* slot index into d_nz_blocks[] (16 int16_t per slot) */
+    int16_t  mv1x;         /* partition 1 quarter-pel X MV (P_16x8 bottom / P_8x16 right) */
+    int16_t  mv1y;         /* partition 1 quarter-pel Y MV */
+    uint8_t  i4_modes[16]; /* I_4x4 Z-order 0..15 intra prediction modes (0..8) */
+} Cu264EncMbMeta;          /* sizeof == 40 */
+
+typedef struct {
+    uint8_t  mb_kind;           /* 0=Inter, 1=I_16x16, 2=I_4x4, 3=I_PCM */
+    uint8_t  pred_mode;         /* I_16x16 mode (0..3) */
+    uint8_t  chroma_mode;       /* 0=DC, 1=H, 2=V, 3=Plane */
+    uint8_t  qp;                /* Luma QP (0..51; 0 for I_PCM) */
+    uint8_t  constrained_intra; /* PPS constrained_intra_pred_flag */
+    uint8_t  pad;
+    uint16_t luma_nz_mask;      /* bits 0..15 (H.264 Z-order 4x4 luma block has non-zero coeff) */
+    uint8_t  intra4x4_modes[16];/* H.264 Z-order 0..15 modes (0..8) */
+    int16_t  mvx[16];           /* H.264 Z-order 0..15 quarter-pel MVs */
+    int16_t  mvy[16];
+    int8_t   ref_idx[16];       /* H.264 Z-order 0..15 ref_list_l0 idx (-1 if unavailable/intra) */
+    uint32_t block_mask;        /* bits 0..26 coded blocks stored in nz_blocks[] (order: 24, 0..15, 25, 26, 16..23) */
+    uint32_t coeff_offset;      /* slot index in nz_blocks[], OR pcm_idx in pcm_buf[] for I_PCM */
+} Cu264DecMbMeta;               /* sizeof == 112 */
+
+typedef struct {
+    uint64_t y[16];
+    uint64_t u[16];
+    uint64_t v[16];
+} Cu264DecDpbPtrs;
+
+#endif /* CU264_CUDA_H */

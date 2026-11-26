@@ -1,0 +1,139 @@
+/*
+ * Shared CUDA Driver API loader & hardware probe for cu264.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "cu264.h"
+#include "cu264_cuda.h"
+#include "cu264_ptx.h"
+
+Cu264CudaApi g_cu264_cu = {0};
+
+const char *cu264_get_ptx(void) {
+    return CU264_PTX;
+}
+
+double cu264_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+int cu264_load_cuda(void) {
+    if (g_cu264_cu.ready) return 1;
+    const char *cands[] = {
+        "libcuda.so.1",
+        "/run/opengl-driver/lib/libcuda.so.1",
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+        "/usr/lib64/libcuda.so.1",
+        NULL
+    };
+    void *so = NULL;
+    for (int i = 0; cands[i]; i++) {
+        so = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+        if (so) break;
+    }
+    if (!so) return 0;
+
+    #define LOAD_SYM(field, sym) do { \
+        g_cu264_cu.field = (typeof(g_cu264_cu.field))dlsym(so, #sym); \
+        if (!g_cu264_cu.field) { dlclose(so); memset(&g_cu264_cu, 0, sizeof(g_cu264_cu)); return 0; } \
+    } while (0)
+
+    LOAD_SYM(cuInit, cuInit);
+    LOAD_SYM(cuDeviceGetCount, cuDeviceGetCount);
+    LOAD_SYM(cuDeviceGet, cuDeviceGet);
+    LOAD_SYM(cuDeviceGetName, cuDeviceGetName);
+    LOAD_SYM(cuCtxCreate_v2, cuCtxCreate_v2);
+    LOAD_SYM(cuCtxDestroy_v2, cuCtxDestroy_v2);
+    LOAD_SYM(cuCtxSetCurrent, cuCtxSetCurrent);
+    LOAD_SYM(cuModuleLoadData, cuModuleLoadData);
+    LOAD_SYM(cuModuleUnload, cuModuleUnload);
+    LOAD_SYM(cuModuleGetFunction, cuModuleGetFunction);
+    LOAD_SYM(cuStreamCreate, cuStreamCreate);
+    LOAD_SYM(cuStreamDestroy_v2, cuStreamDestroy_v2);
+    LOAD_SYM(cuStreamSynchronize, cuStreamSynchronize);
+    LOAD_SYM(cuMemAlloc_v2, cuMemAlloc_v2);
+    LOAD_SYM(cuMemFree_v2, cuMemFree_v2);
+    LOAD_SYM(cuMemAllocHost_v2, cuMemAllocHost_v2);
+    LOAD_SYM(cuMemFreeHost, cuMemFreeHost);
+    LOAD_SYM(cuMemcpyHtoDAsync_v2, cuMemcpyHtoDAsync_v2);
+    LOAD_SYM(cuMemcpyDtoHAsync_v2, cuMemcpyDtoHAsync_v2);
+    LOAD_SYM(cuMemcpyDtoDAsync_v2, cuMemcpyDtoDAsync_v2);
+    LOAD_SYM(cuMemsetD8Async, cuMemsetD8Async);
+    LOAD_SYM(cuMemsetD32Async, cuMemsetD32Async);
+    LOAD_SYM(cuLaunchKernel, cuLaunchKernel);
+    #undef LOAD_SYM
+
+    g_cu264_cu.cuStreamBeginCapture_v2 = (pfn_cuStreamBeginCapture)dlsym(so, "cuStreamBeginCapture_v2");
+    g_cu264_cu.cuStreamEndCapture = (pfn_cuStreamEndCapture)dlsym(so, "cuStreamEndCapture");
+    g_cu264_cu.cuGraphInstantiate_v2 = (pfn_cuGraphInstantiate)dlsym(so, "cuGraphInstantiate_v2");
+    if (!g_cu264_cu.cuGraphInstantiate_v2) {
+        g_cu264_cu.cuGraphInstantiate_v2 = (pfn_cuGraphInstantiate)dlsym(so, "cuGraphInstantiate");
+    }
+    g_cu264_cu.cuGraphLaunch = (pfn_cuGraphLaunch)dlsym(so, "cuGraphLaunch");
+    g_cu264_cu.cuGraphDestroy = (pfn_cuGraphDestroy)dlsym(so, "cuGraphDestroy");
+    g_cu264_cu.cuGraphExecDestroy = (pfn_cuGraphExecDestroy)dlsym(so, "cuGraphExecDestroy");
+    g_cu264_cu.has_graphs = (
+        g_cu264_cu.cuStreamBeginCapture_v2 &&
+        g_cu264_cu.cuStreamEndCapture &&
+        g_cu264_cu.cuGraphInstantiate_v2 &&
+        g_cu264_cu.cuGraphLaunch &&
+        g_cu264_cu.cuGraphDestroy &&
+        g_cu264_cu.cuGraphExecDestroy
+    ) ? 1 : 0;
+
+    if (g_cu264_cu.cuInit(0) != 0) return 0;
+    int cnt = 0;
+    if (g_cu264_cu.cuDeviceGetCount(&cnt) != 0 || cnt <= 0) return 0;
+    g_cu264_cu.so = so;
+    g_cu264_cu.ready = 1;
+    return 1;
+}
+
+int cu264_probe(char *device_name, int max_len) {
+    if (!cu264_load_cuda()) return 0;
+    CUdevice dev = 0;
+    if (g_cu264_cu.cuDeviceGet(&dev, 0) != 0) return 0;
+    if (device_name && max_len > 0) {
+        device_name[0] = '\0';
+        g_cu264_cu.cuDeviceGetName(device_name, max_len, dev);
+    }
+    CUcontext ctx = NULL;
+    if (g_cu264_cu.cuCtxCreate_v2(&ctx, CU264_CTX_BLOCKING_SYNC, dev) != 0 || !ctx) return 0;
+    CUmodule mod = NULL;
+    int ok = 0;
+    static const char *const k_names[] = {
+        "k_pframe_me",
+        "k_pframe_encode_mb",
+        "k_iframe_diag",
+        "k_p_intra_diag",
+        "k_aq_resolve",
+        "k_deblock_enc_diag",
+        "k_dec_inter_mb",
+        "k_dec_intra_diag",
+        "k_deblock_dec_diag",
+        "k_pack_nv12",
+        NULL
+    };
+    if (g_cu264_cu.cuModuleLoadData(&mod, CU264_PTX) == 0 && mod) {
+        ok = 1;
+        for (int i = 0; k_names[i]; i++) {
+            CUfunction f = NULL;
+            if (g_cu264_cu.cuModuleGetFunction(&f, mod, k_names[i]) != 0 || !f) {
+                ok = 0;
+                break;
+            }
+        }
+        g_cu264_cu.cuModuleUnload(mod);
+    }
+    g_cu264_cu.cuCtxDestroy_v2(ctx);
+    return ok;
+}

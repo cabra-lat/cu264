@@ -1,0 +1,121 @@
+/*
+ * cu264 — Standalone CUDA H.264 Constrained Baseline Encoder & Decoder
+ *
+ * Uses the NVIDIA CUDA Driver API (`libcuda.so.1` via dlopen) and embedded PTX
+ * (`compute_50`) so GPUs without hardware NVENC/NVDEC silicon (e.g. GeForce 940MX,
+ * MX150, GT 1030) can encode and decode compliant H.264 streams with zero CUDA
+ * Toolkit runtime dependencies.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef CU264_H
+#define CU264_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Probe CUDA availability and verify that all cu264 PTX kernels load cleanly.
+ * Returns 1 if ready, 0 otherwise. Optionally writes the GPU name into `device_name`.
+ */
+int cu264_probe(char *device_name, int max_len);
+
+/* ─────────────────────────────── Encoder API ─────────────────────────────── */
+
+typedef struct {
+    int width;
+    int height;
+    int fps;            /* default: 30 */
+    int bitrate_kbps;   /* default: 4500 */
+    int gop_size;       /* default: fps */
+    int enable_deblock; /* 1 = ITU-T in-loop deblocking ON (default), 0 = OFF */
+    int enable_halfpel; /* 1 = 6-tap Wiener half-pel ME + quarter-pel MC ON (default), 0 = integer only */
+    int enable_p_intra; /* 1 = Intra I_16x16 MB fallback inside P-frames ON (default), 0 = OFF */
+} Cu264EncConfig;
+
+typedef struct {
+    double gpu_ms;
+    double pack_ms;
+    int    qp;
+    double skip_pct;
+    int    intra_mbs;
+    int    is_idr;
+    int    bytes;
+} Cu264EncStats;
+
+/** Return a default-initialized encoder configuration for (width x height @ fps). */
+void cu264_enc_config_default(Cu264EncConfig *cfg, int width, int height, int fps, int bitrate_kbps);
+
+/** Create an encoder context. Returns NULL on failure. */
+void *cu264_enc_create(const Cu264EncConfig *cfg);
+
+/** Update target CBR bitrate dynamically (kbps). */
+void cu264_enc_set_bitrate(void *enc, int bitrate_kbps);
+
+/** Force the next encoded frame to be an IDR keyframe with SPS+PPS. */
+void cu264_enc_force_idr(void *enc);
+
+/**
+ * Encode one NV12 frame into H.264 Annex-B byte-stream.
+ * `*out_buf` remains valid until the next `cu264_enc_encode_nv12` or `cu264_enc_destroy` call.
+ * Returns 0 on success, non-zero on error.
+ */
+int cu264_enc_encode_nv12(
+    void *enc,
+    const uint8_t *y_plane, int y_stride,
+    const uint8_t *uv_plane, int uv_stride,
+    int force_idr,
+    const uint8_t **out_buf,
+    Cu264EncStats *out_stats
+);
+
+/** Destroy an encoder context and release CUDA device/host memory. */
+void cu264_enc_destroy(void *enc);
+
+/* ─────────────────────────────── Decoder API ─────────────────────────────── */
+
+typedef struct {
+    const uint8_t *y;    /* Cropped luma plane (width x height, stride = y_stride) */
+    const uint8_t *u;    /* Cropped Cb plane (width/2 x height/2, stride = uv_stride) */
+    const uint8_t *v;    /* Cropped Cr plane (width/2 x height/2, stride = uv_stride) */
+    const uint8_t *nv12; /* Optional contiguous NV12 buffer (width*height + width*height/2, tight pitch = width) */
+    int width;
+    int height;
+    int y_stride;
+    int uv_stride;
+    int frame_num;
+    int is_idr;
+    double parse_ms;
+    double gpu_ms;
+} Cu264DecFrame;
+
+/** Create a CUDA H.264 Constrained Baseline decoder context. Returns NULL on failure. */
+void *cu264_dec_create(void);
+
+/**
+ * Decode one Annex-B Access Unit (may contain SPS, PPS, SEI, and one IDR or P slice).
+ * Returns:
+ *   1 if a reconstructed picture was produced into `*out_frame`,
+ *   0 if the input contained only parameter sets / non-VCL NALs (no frame output yet),
+ *  <0 on parse/CUDA error.
+ * Plane pointers in `*out_frame` stay valid until the next `cu264_dec_decode_au` or `cu264_dec_destroy`.
+ */
+int cu264_dec_decode_au(
+    void *dec,
+    const uint8_t *annexb,
+    int size,
+    Cu264DecFrame *out_frame
+);
+
+/** Destroy a decoder context and free DPB / device allocations. */
+void cu264_dec_destroy(void *dec);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CU264_H */

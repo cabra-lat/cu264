@@ -1,0 +1,11 @@
+*.o
+*.a
+*.so
+cu264
+cu264_cli
+result
+__pycache__/
+*.pyc
+*.h264
+*.yuv
+*.nv12

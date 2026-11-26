@@ -1,0 +1,42 @@
+# Contributing to `cu264`
+
+Contributions are warmly welcomed—especially around GPU compute optimizations, multimedia framework integrations, and conformance testing.
+
+## Architecture Overview
+
+- `src/cu264_kernels.cu` — Self-contained CUDA C kernels (no external SDK headers required), compiled ahead of time into `src/cu264_ptx.h` (`compute_50`, PTX `.version 7.4` for broad driver compatibility):
+  - Encoder: `k_pframe_me` (coarse+fine ME, qpel SATD, `P_16x8`/`P_8x16`, temporal PMV, P-intra), `k_pframe_encode_mb` (qpel MC, 4×4 DCT/quant/IDCT, Variance AQ, JVT-B118 decimation), `k_iframe_diag` (`I_16x16` + 9-mode `I_4x4`), `k_p_intra_diag` (P-frame `I_16x16` fallback), `k_aq_resolve`, and `k_deblock_enc_diag`.
+  - Decoder: `k_dec_inter_mb`, `k_dec_intra_diag`, `k_deblock_dec_diag`, and `k_pack_nv12`.
+- `src/cu264_common.c` — Dynamic `dlopen("libcuda.so.1")` Driver API loader (with NixOS `/run/opengl-driver/lib/libcuda.so.1` discovery) + optional CUDA Graph symbols (`cuStreamBeginCapture_v2`, `cuGraphInstantiate_v2`, `cuGraphLaunch`).
+- `src/cu264_enc.c` — Encoder v2 host runtime, Annex A `level_idc` selector, smoothed ABR rate controller (`QP 10..51`), CUDA Graph wavefront launcher, and CAVLC Annex-B bitstream packer.
+- `src/cu264_dec.c` — Decoder v1 RBSP/Slice/CAVLC parser, multi-reference DPB manager, per-slot lazy CUDA Graph wavefront launcher (`step = mb_x + 2 * mb_y`), and cropped NV12 output staging.
+- `package.nix` & `flake.nix` — Pure GPL-2.0-or-later NixOS derivation, overlay, and sandbox verification checks.
+
+## Building, Installing & Regenerating PTX
+
+```bash
+# Build from checked-in PTX (needs only gcc/make; works without CUDA Toolkit)
+make
+
+# Stage or install CLI, libcu264.so, libcu264.a, cu264.h, and cu264.pc
+make install PREFIX=/usr/local
+
+# Regenerate src/cu264_ptx.h from src/cu264_kernels.cu (requires libnvrtc.so + NVIDIA GPU)
+make ptx
+
+# Run full encoder + decoder bit-exactness suite against ffmpeg & libx264
+make test
+```
+
+## Coding & Verification Standards
+
+1. Keep zero compiler warnings under `gcc -O3 -Wall -Wextra` and zero NVRTC warnings under `--gpu-architecture=compute_50`.
+2. Preserve runtime independence from `libcudart` and toolkit SDK headers.
+3. All decoder or encoder conformance changes must pass `make test` (`max_diff Y=0, U=0, V=0` vs `ffmpeg` across self-encoded streams and external `libx264 -profile:v baseline` multi-ref / cropped bitstreams).
+
+## High-Impact Areas
+
+- **Persistent wavefront kernels:** Replacing host-side step iteration with an in-kernel atomic tile counter on Maxwell+ (`sm_50`).
+- **Zero-copy device-pointer API:** Accepting/returning `CUdeviceptr` / OpenGL PBO textures for compositors and GStreamer/OBS pipelines.
+- **Framework plugins:** Native `GstVideoEncoder` / `GstVideoDecoder`, OBS Studio `obs_encoder_info`, and FFmpeg `libavcodec` (`h264_cuda`) wrappers.
+- **CABAC / Main Profile exploration:** Parallelized syntax element offload or GPU-assisted RDO.
