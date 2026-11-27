@@ -11,7 +11,9 @@ Milestone 2 & Milestone 3 Conformance & Bit-Exactness Verification Suite for cu2
 
 import ctypes
 import math
+import os
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
 
@@ -20,7 +22,20 @@ TMPD = Path(tempfile.mkdtemp(prefix="cu264_test_"))
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-LIB = ctypes.CDLL(str(ROOT / "libcu264.so"))
+
+
+def load_cu264_lib() -> ctypes.CDLL:
+    env_p = os.environ.get("CU264_LIB")
+    if env_p:
+        return ctypes.CDLL(env_p)
+    if sys.platform == "win32":
+        for cand in (ROOT / "cu264.dll", ROOT / "build" / "Release" / "cu264.dll", ROOT / "build" / "cu264.dll"):
+            if cand.exists():
+                return ctypes.CDLL(str(cand))
+    return ctypes.CDLL(str(ROOT / "libcu264.so"))
+
+
+LIB = load_cu264_lib()
 
 
 class Cu264EncConfig(ctypes.Structure):
@@ -429,7 +444,7 @@ def main():
     print("[PASS] yuv420p_vs_nv12_crop_640x360: byte-exact identical bitstream!")
 
     # CLI pipe test: ffmpeg testsrc2 Y4M -> cu264 encode -i - -o - -> cu264 decode -i - -o - --y4m -> ffmpeg verify
-    cli = str(ROOT / "cu264")
+    cli = os.environ.get("CU264_CLI") or str(ROOT / ("cu264.exe" if sys.platform == "win32" else "cu264"))
     y4m_bytes = subprocess.run([
         "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
         "-frames:v", "12", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-",
@@ -505,14 +520,20 @@ def main():
     z_dec_hd = LIB.cu264_dec_create()
     assert z_enc_hd and z_dec_hd
 
-    # Upload tight 1280x720 NV12 and BGRA/RGBA via libcuda.so.1 inside active Primary Context
+    # Upload tight 1280x720 NV12 and BGRA/RGBA via CUDA Driver API inside active Primary Context
     cu = None
-    for cand in ("libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1"):
+    if sys.platform == "win32":
         try:
-            cu = ctypes.CDLL(cand)
-            break
+            cu = ctypes.WinDLL("nvcuda.dll")
         except OSError:
-            pass
+            cu = None
+    else:
+        for cand in ("libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1"):
+            try:
+                cu = ctypes.CDLL(cand)
+                break
+            except OSError:
+                pass
     assert cu is not None
     cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]

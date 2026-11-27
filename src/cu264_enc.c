@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,7 +67,7 @@ static inline void bw_put_bits(Cu264BitWriter *bw, uint32_t val, int n) {
 
 static inline void bw_put_ue(Cu264BitWriter *bw, uint32_t v) {
     uint32_t x = v + 1u;
-    int bits = 32 - __builtin_clz(x);
+    int bits = 32 - cu264_clz32(x);
     if (bits > 1) bw_put_bits(bw, 0, bits - 1);
     bw_put_bits(bw, x, bits);
 }

@@ -20,6 +20,16 @@ def find_nvrtc() -> Path:
     env_p = os.environ.get("NVRTC_LIB")
     if env_p and os.path.isfile(env_p):
         return Path(env_p)
+    if os.name == "nt":
+        cuda_path = os.environ.get("CUDA_PATH", r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+        for pat in (
+            f"{cuda_path}/bin/nvrtc64_*.dll",
+            f"{cuda_path}/*/bin/nvrtc64_*.dll",
+        ):
+            hits = sorted(glob.glob(pat))
+            if hits:
+                return Path(hits[-1])
+        raise FileNotFoundError("nvrtc64_*.dll not found (set CUDA_PATH or NVRTC_LIB)")
     cands = (
         glob.glob("/nix/store/*cuda-merged*/lib/libnvrtc.so")
         + glob.glob("/nix/store/*cuda_nvrtc*-lib/lib/libnvrtc.so")
@@ -32,9 +42,12 @@ def find_nvrtc() -> Path:
 
 
 def find_libcuda() -> ctypes.CDLL:
+    if os.name == "nt":
+        return ctypes.WinDLL("nvcuda.dll")
     for cand in (
         "libcuda.so.1",
         "/run/opengl-driver/lib/libcuda.so.1",
+        "/usr/lib/wsl/lib/libcuda.so.1",
         "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
         "/usr/lib64/libcuda.so.1",
     ):

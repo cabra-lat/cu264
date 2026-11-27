@@ -8,9 +8,12 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       cu264Pkg = pkgs.callPackage ./package.nix { src = self; };
+      winCrossPkgs = pkgs.pkgsCross.mingw-msvcrt-x86_64 or pkgs.pkgsCross.mingwW64;
+      cu264WinPkg = winCrossPkgs.callPackage ./package.nix { src = self; };
     in {
       packages.${system} = {
         cu264 = cu264Pkg;
+        windows = cu264WinPkg;
         default = cu264Pkg;
       };
 

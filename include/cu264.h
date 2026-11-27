@@ -1,10 +1,10 @@
 /*
  * cu264 — Standalone CUDA H.264 Constrained Baseline Encoder & Decoder
  *
- * Uses the NVIDIA CUDA Driver API (`libcuda.so.1` via dlopen) and embedded PTX
- * (`compute_50`) so GPUs without hardware NVENC/NVDEC silicon (e.g. GeForce 940MX,
- * MX150, GT 1030) can encode and decode compliant H.264 streams with zero CUDA
- * Toolkit runtime dependencies.
+ * Uses the NVIDIA CUDA Driver API (`libcuda.so.1` via dlopen on Linux/WSL2, or
+ * `nvcuda.dll` via LoadLibrary on Windows) and embedded PTX (`compute_50`) so GPUs
+ * without hardware NVENC/NVDEC silicon (e.g. GeForce 940MX, MX150, GT 1030) can
+ * encode and decode compliant H.264 streams with zero CUDA Toolkit dependencies.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -14,22 +14,38 @@
 
 #include <stdint.h>
 
+#ifndef CU264_API
+#  if defined(_WIN32) || defined(__CYGWIN__)
+#    if defined(CU264_BUILD_SHARED)
+#      define CU264_API __declspec(dllexport)
+#    elif defined(CU264_DLL)
+#      define CU264_API __declspec(dllimport)
+#    else
+#      define CU264_API
+#    endif
+#  elif defined(__GNUC__) && __GNUC__ >= 4
+#    define CU264_API __attribute__((visibility("default")))
+#  else
+#    define CU264_API
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /** Return number of visible CUDA GPUs (0 if CUDA Driver unavailable). */
-int cu264_device_count(void);
+CU264_API int cu264_device_count(void);
 
 /**
  * Probe CUDA availability on the specified GPU (device_id < 0 resolves CU264_DEVICE or 0)
  * and verify that all cu264 PTX kernels load cleanly.
  * Returns 1 if ready, 0 otherwise. Optionally writes the GPU name into `device_name`.
  */
-int cu264_probe_device(int device_id, char *device_name, int max_len);
+CU264_API int cu264_probe_device(int device_id, char *device_name, int max_len);
 
 /** Convenience wrapper equivalent to `cu264_probe_device(-1, device_name, max_len)`. */
-int cu264_probe(char *device_name, int max_len);
+CU264_API int cu264_probe(char *device_name, int max_len);
 
 /* ─────────────────────────────── Encoder API ─────────────────────────────── */
 
@@ -72,36 +88,36 @@ typedef struct {
 } Cu264EncStats;
 
 /** Return a default-initialized encoder configuration for (width x height @ fps). */
-void cu264_enc_config_default(Cu264EncConfig *cfg, int width, int height, int fps, int bitrate_kbps);
+CU264_API void cu264_enc_config_default(Cu264EncConfig *cfg, int width, int height, int fps, int bitrate_kbps);
 
 /**
  * Apply an x264-style speed/quality preset ("ultrafast", "superfast", "veryfast",
  * "faster", "fast", "medium", "slow") to an initialized Cu264EncConfig.
  * Returns 0 on success, -1 if preset_name is unknown.
  */
-int cu264_enc_config_preset(Cu264EncConfig *cfg, const char *preset_name);
+CU264_API int cu264_enc_config_preset(Cu264EncConfig *cfg, const char *preset_name);
 
 /**
  * Validate/apply an H.264 profile ("baseline", "constrained_baseline").
  * Returns 0 on success, -1 if unsupported.
  */
-int cu264_enc_config_profile(Cu264EncConfig *cfg, const char *profile_name);
+CU264_API int cu264_enc_config_profile(Cu264EncConfig *cfg, const char *profile_name);
 
 /** Create an encoder context. Returns NULL on failure. */
-void *cu264_enc_create(const Cu264EncConfig *cfg);
+CU264_API void *cu264_enc_create(const Cu264EncConfig *cfg);
 
 /** Update target CBR bitrate dynamically (kbps). */
-void cu264_enc_set_bitrate(void *enc, int bitrate_kbps);
+CU264_API void cu264_enc_set_bitrate(void *enc, int bitrate_kbps);
 
 /** Force the next encoded frame to be an IDR keyframe with SPS+PPS. */
-void cu264_enc_force_idr(void *enc);
+CU264_API void cu264_enc_force_idr(void *enc);
 
 /**
  * Encode one NV12 frame into H.264 Annex-B byte-stream.
  * `*out_buf` remains valid until the next `cu264_enc_encode_nv12` or `cu264_enc_destroy` call.
  * Returns 0 on success, non-zero on error.
  */
-int cu264_enc_encode_nv12(
+CU264_API int cu264_enc_encode_nv12(
     void *enc,
     const uint8_t *y_plane, int y_stride,
     const uint8_t *uv_plane, int uv_stride,
@@ -115,7 +131,7 @@ int cu264_enc_encode_nv12(
  * `*out_buf` remains valid until the next encode or `cu264_enc_destroy` call.
  * Returns 0 on success, non-zero on error.
  */
-int cu264_enc_encode_yuv420p(
+CU264_API int cu264_enc_encode_yuv420p(
     void *enc,
     const uint8_t *y_plane, int y_stride,
     const uint8_t *u_plane, int u_stride,
@@ -144,7 +160,7 @@ typedef struct {
  * Tight, uncropped NV12 inputs are read directly in-place; strided/cropped NV12, YUV420p,
  * BGRA, or RGBA inputs are padded/converted in VRAM on-GPU before encoding.
  */
-int cu264_enc_encode_device(
+CU264_API int cu264_enc_encode_device(
     void *enc,
     const Cu264DevInput *input,
     int force_idr,
@@ -153,7 +169,7 @@ int cu264_enc_encode_device(
 );
 
 /** Destroy an encoder context and release CUDA device/host memory. */
-void cu264_enc_destroy(void *enc);
+CU264_API void cu264_enc_destroy(void *enc);
 
 /* ─────────────────────────────── Decoder API ─────────────────────────────── */
 
@@ -189,10 +205,10 @@ typedef struct {
 } Cu264DecDevFrame;
 
 /** Create a CUDA H.264 Constrained Baseline decoder context on a specific GPU (-1 = auto). */
-void *cu264_dec_create_device(int device_id);
+CU264_API void *cu264_dec_create_device(int device_id);
 
 /** Create a CUDA H.264 Constrained Baseline decoder context. Returns NULL on failure. */
-void *cu264_dec_create(void);
+CU264_API void *cu264_dec_create(void);
 
 /**
  * Decode one Annex-B Access Unit (may contain SPS, PPS, SEI, and one IDR or P slice).
@@ -202,7 +218,7 @@ void *cu264_dec_create(void);
  *  <0 on parse/CUDA error.
  * Plane pointers in `*out_frame` stay valid until the next decode or `cu264_dec_destroy`.
  */
-int cu264_dec_decode_au(
+CU264_API int cu264_dec_decode_au(
     void *dec,
     const uint8_t *annexb,
     int size,
@@ -213,7 +229,7 @@ int cu264_dec_decode_au(
  * Zero-copy decode keeping reconstructed Y/U/V and tight NV12 strictly on GPU (zero D2H copies).
  * Returned CUdeviceptr values remain valid until the next decode or `cu264_dec_destroy` call.
  */
-int cu264_dec_decode_au_device(
+CU264_API int cu264_dec_decode_au_device(
     void *dec,
     const uint8_t *annexb,
     int size,
@@ -221,7 +237,7 @@ int cu264_dec_decode_au_device(
 );
 
 /** Destroy a decoder context and free DPB / device allocations. */
-void cu264_dec_destroy(void *dec);
+CU264_API void cu264_dec_destroy(void *dec);
 
 #ifdef __cplusplus
 }

@@ -4,7 +4,7 @@
 
 `cu264` is a lightweight C + CUDA compute implementation of **ITU-T H.264 Constrained Baseline (`profile_idc = 66`, CAVLC)** built for NVIDIA GPUs that ship without dedicated video encode/decode ASICs (such as **GeForce 940MX, 930MX, 920MX, MX110, MX130, MX150, MX250, MX350, MX450, GT 1030**) as well as compute-only GPUs.
 
-Instead of linking against `libcudart` or shipping a heavyweight SDK, `cu264` embeds a compact `sm_50` PTX module (patched `.version 7.4` for broad NVIDIA driver support back to R470) and resolves **`libcuda.so.1` dynamically at runtime via `dlopen`**—using **CUDA Graphs** (`cuStreamBeginCapture_v2` / `cuGraphLaunch`) to eliminate wavefront launch overhead and `CU_CTX_SCHED_BLOCKING_SYNC` (`0x04`) to keep host CPU spin near zero.
+Instead of linking against `libcudart` or shipping a heavyweight SDK, `cu264` embeds a compact `sm_50` PTX module (patched `.version 7.4` for broad NVIDIA driver support back to R470) and resolves **`libcuda.so.1` via `dlopen`** (Linux/NixOS/WSL2) or **`nvcuda.dll` via `LoadLibrary`** (Windows) at runtime—using **CUDA Graphs** (`cuStreamBeginCapture_v2` / `cuGraphLaunch`) to eliminate wavefront launch overhead and `CU_CTX_SCHED_BLOCKING_SYNC` (`0x04`) to keep host CPU spin near zero.
 
 ---
 
@@ -15,7 +15,7 @@ Instead of linking against `libcudart` or shipping a heavyweight SDK, `cu264` em
 - **x264-Style Presets & Profile Support:** `--preset ultrafast|superfast|veryfast|faster|fast|medium|slow` and `--profile baseline` (H.264 Constrained Baseline `profile_idc = 66`), exposed via CLI and C API (`cu264_enc_config_preset`, `cu264_enc_config_profile`).
 - **Bit-exact Decoder v1 (`max_diff Y=0, U=0, V=0` vs `ffmpeg`):** Multi-reference DPB (`max_num_ref_frames` up to 16 + reordering + sliding-window marking), `I_16x16` (`V/H/DC/Plane`), all 9 `I_4x4` directional modes, `I_PCM`, `P_Skip`, `P_16x16`, `P_16x8`, `P_8x16`, `P_8x8` (`8x8/8x4/4x8/4x4`), arbitrary SPS frame cropping, and shared ITU-T Sec. 8.7 deblocking.
 - **Encoder v2:** Coarse-to-fine SIMD `vabsdiff4` ME with temporal spatial-median MV prediction (`d_prev_meta`), **64-thread cooperative 6-tap Wiener half-pel & quarter-pel luma + 1/8-pel chroma ME/MC**, **`P_16x8` / `P_8x16` SATD motion partitioning**, **`I_4x4` 9-mode + `I_16x16` (`V/H/DC/Plane`) Intra coding** (`I_16x16` Intra fallback in P-frames), Variance AQ (`mb_qp_delta`), JVT-B118 DCT thresholding, parallel 32-thread/MB skewed-wavefront deblocking overlapped with asynchronous `d2h_stream` CAVLC packing, smoothed ABR rate control (`QP 10..51`), and **automatic Annex A Table A-1 `level_idc`** (`1.0`–`5.2`).
-- **Build anywhere & NixOS-ready:** Checked-in PTX means end users only need `gcc` & `make` (`make install` ships `cu264`, `libcu264.so`, `libcu264.a`, `cu264.h`, and `cu264.pc`), and Nix/NixOS users can build purely from source (`package.nix` / `flake.nix`, GPL-2.0-or-later) with automatic `/run/opengl-driver/lib/libcuda.so.1` discovery at runtime.
+- **Cross-platform (`Linux`, `Windows`, `WSL2`, `NixOS`):** Checked-in PTX means end users only need `gcc` & `make` on Linux (`make install` ships `cu264`, `libcu264.so`, `libcu264.a`, `cu264.h`, and `cu264.pc`) or CMake/MSVC/MinGW on Windows (`cu264.exe`, `cu264.dll`, `cu264_static.lib`), while Nix/NixOS provides pure native & Windows cross builds (`nix build`, `nix build .#windows`).
 
 ---
 
@@ -199,9 +199,29 @@ python3 tools/bench_vs_x264.py --frames 120
 python3 tools/bench_quality.py --frames 90 --size 1280x720 --fps 30
 ```
 
-Regenerating embedded PTX (only needed when editing `src/cu264_kernels.cu`; requires `libnvrtc.so`):
+Regenerating embedded PTX (only needed when editing `src/cu264_kernels.cu`; requires `libnvrtc.so` on Linux or `CUDA_PATH` `nvrtc64_*.dll` on Windows):
 ```bash
 make ptx
+```
+
+### Windows (`nvcuda.dll` Runtime Discovery)
+
+On Windows (`x86_64`), `cu264` loads `System32\nvcuda.dll` dynamically via `LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` with zero CUDA Toolkit DLLs or extra MinGW runtime DLLs (`cu264.exe` and `cu264.dll` import only `KERNEL32.dll` and C runtime):
+
+```cmd
+:: Build with Visual Studio (MSVC + CMake, Release DLL + static lib + cu264.exe)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+cmake --install build --config Release --prefix stage
+stage\bin\cu264.exe probe
+
+:: Or in MSYS2 / MinGW-w64 (auto-detects Windows_NT and builds cu264.dll + cu264.exe)
+make -j%NUMBER_OF_PROCESSORS%
+```
+
+Cross-compiling Windows artifacts from Linux with Nix:
+```bash
+nix build .#windows   # emits result/bin/cu264.exe, result/bin/cu264.dll, result/lib/libcu264.{dll.a,a}
 ```
 
 ---
@@ -211,13 +231,14 @@ make ptx
 `cu264` is natively packageable on NixOS and directly compatible with `nixpkgs`:
 
 - **Pure GPL-2.0-or-later sandbox build:** Builds cleanly from checked-in `src/cu264_ptx.h` with only `gcc` and `gnumake`—no `cudaPackages` or unfree build inputs required.
-- **Zero-wrapper Linux / NixOS / WSL2 GPU runtime:** [`src/cu264_common.c`](src/cu264_common.c) automatically probes `libcuda.so.1`, `/run/opengl-driver/lib/libcuda.so.1` (NixOS), and `/usr/lib/wsl/lib/libcuda.so.1` (WSL2) via `dlopen`, with multi-GPU selection (`--device N` or `CU264_DEVICE`).
-- **Standard outputs:** [`package.nix`](package.nix) installs `$out/bin/cu264`, `$out/lib/libcu264.{so*,a}`, `$out/include/cu264.h`, and `$out/lib/pkgconfig/cu264.pc`, and [`flake.nix`](flake.nix) provides `packages`, `apps`, `overlays.default`, `checks` (including `pkg-config` linkage), and `devShells`.
+- **Zero-wrapper Linux / NixOS / WSL2 / Windows runtime:** [`src/cu264_common.c`](src/cu264_common.c) automatically probes `libcuda.so.1`, `/run/opengl-driver/lib/libcuda.so.1` (NixOS), `/usr/lib/wsl/lib/libcuda.so.1` (WSL2), or `nvcuda.dll` (Windows), with multi-GPU selection (`--device N` or `CU264_DEVICE`).
+- **Standard outputs:** [`package.nix`](package.nix) installs `$out/bin/cu264`, `$out/lib/libcu264.{so*,a}`, `$out/include/cu264.h`, and `$out/lib/pkgconfig/cu264.pc`, and [`flake.nix`](flake.nix) provides `packages.{cu264,windows,default}`, `apps`, `overlays.default`, `checks` (including `pkg-config` linkage), and `devShells`.
 
 ```bash
-# Build, run sandbox checks, probe host GPU, or run full test suite via Nix Flakes
+# Build, run sandbox checks, probe host GPU, cross-compile Windows, or run full test suite
 nix flake check
 nix build
+nix build .#windows
 nix run . -- probe
 nix develop --command make test
 ```

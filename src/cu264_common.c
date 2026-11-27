@@ -3,12 +3,24 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-#define _GNU_SOURCE
-#include <dlfcn.h>
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  define _GNU_SOURCE
+#  include <dlfcn.h>
+#  include <time.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "cu264.h"
 #include "cu264_cuda.h"
@@ -21,13 +33,29 @@ const char *cu264_get_ptx(void) {
 }
 
 double cu264_mono_ms(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
 }
 
-int cu264_load_cuda(void) {
-    if (g_cu264_cu.ready) return 1;
+static void *cu264_cuda_open(void) {
+#ifdef _WIN32
+#  ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#  define CU264_LOAD_SYSTEM32 0x00000800u
+#  else
+#  define CU264_LOAD_SYSTEM32 LOAD_LIBRARY_SEARCH_SYSTEM32
+#  endif
+    HMODULE mod = LoadLibraryExA("nvcuda.dll", NULL, CU264_LOAD_SYSTEM32);
+    if (!mod) mod = LoadLibraryA("nvcuda.dll");
+    return (void *)mod;
+#else
     const char *cands[] = {
         "libcuda.so.1",
         "/run/opengl-driver/lib/libcuda.so.1",
@@ -36,52 +64,75 @@ int cu264_load_cuda(void) {
         "/usr/lib64/libcuda.so.1",
         NULL
     };
-    void *so = NULL;
     for (int i = 0; cands[i]; i++) {
-        so = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
-        if (so) break;
+        void *so = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+        if (so) return so;
     }
+    return NULL;
+#endif
+}
+
+static uintptr_t cu264_cuda_sym(void *so, const char *name) {
+#ifdef _WIN32
+    return (uintptr_t)GetProcAddress((HMODULE)so, name);
+#else
+    return (uintptr_t)dlsym(so, name);
+#endif
+}
+
+static void cu264_cuda_close(void *so) {
+    if (!so) return;
+#ifdef _WIN32
+    FreeLibrary((HMODULE)so);
+#else
+    dlclose(so);
+#endif
+}
+
+int cu264_load_cuda(void) {
+    if (g_cu264_cu.ready) return 1;
+    void *so = cu264_cuda_open();
     if (!so) return 0;
 
-    #define LOAD_SYM(field, sym) do { \
-        g_cu264_cu.field = (typeof(g_cu264_cu.field))dlsym(so, #sym); \
-        if (!g_cu264_cu.field) { dlclose(so); memset(&g_cu264_cu, 0, sizeof(g_cu264_cu)); return 0; } \
+    #define LOAD_SYM(field, sym, pfn_type) do { \
+        g_cu264_cu.field = (pfn_type)cu264_cuda_sym(so, #sym); \
+        if (!g_cu264_cu.field) { cu264_cuda_close(so); memset(&g_cu264_cu, 0, sizeof(g_cu264_cu)); return 0; } \
     } while (0)
 
-    LOAD_SYM(cuInit, cuInit);
-    LOAD_SYM(cuDeviceGetCount, cuDeviceGetCount);
-    LOAD_SYM(cuDeviceGet, cuDeviceGet);
-    LOAD_SYM(cuDeviceGetName, cuDeviceGetName);
-    LOAD_SYM(cuCtxCreate_v2, cuCtxCreate_v2);
-    LOAD_SYM(cuCtxDestroy_v2, cuCtxDestroy_v2);
-    LOAD_SYM(cuCtxSetCurrent, cuCtxSetCurrent);
-    LOAD_SYM(cuModuleLoadData, cuModuleLoadData);
-    LOAD_SYM(cuModuleUnload, cuModuleUnload);
-    LOAD_SYM(cuModuleGetFunction, cuModuleGetFunction);
-    LOAD_SYM(cuStreamCreate, cuStreamCreate);
-    LOAD_SYM(cuStreamDestroy_v2, cuStreamDestroy_v2);
-    LOAD_SYM(cuStreamSynchronize, cuStreamSynchronize);
-    LOAD_SYM(cuMemAlloc_v2, cuMemAlloc_v2);
-    LOAD_SYM(cuMemFree_v2, cuMemFree_v2);
-    LOAD_SYM(cuMemAllocHost_v2, cuMemAllocHost_v2);
-    LOAD_SYM(cuMemFreeHost, cuMemFreeHost);
-    LOAD_SYM(cuMemcpyHtoDAsync_v2, cuMemcpyHtoDAsync_v2);
-    LOAD_SYM(cuMemcpyDtoHAsync_v2, cuMemcpyDtoHAsync_v2);
-    LOAD_SYM(cuMemcpyDtoDAsync_v2, cuMemcpyDtoDAsync_v2);
-    LOAD_SYM(cuMemsetD8Async, cuMemsetD8Async);
-    LOAD_SYM(cuMemsetD32Async, cuMemsetD32Async);
-    LOAD_SYM(cuLaunchKernel, cuLaunchKernel);
+    LOAD_SYM(cuInit, cuInit, pfn_cuInit);
+    LOAD_SYM(cuDeviceGetCount, cuDeviceGetCount, pfn_cuDeviceGetCount);
+    LOAD_SYM(cuDeviceGet, cuDeviceGet, pfn_cuDeviceGet);
+    LOAD_SYM(cuDeviceGetName, cuDeviceGetName, pfn_cuDeviceGetName);
+    LOAD_SYM(cuCtxCreate_v2, cuCtxCreate_v2, pfn_cuCtxCreate);
+    LOAD_SYM(cuCtxDestroy_v2, cuCtxDestroy_v2, pfn_cuCtxDestroy);
+    LOAD_SYM(cuCtxSetCurrent, cuCtxSetCurrent, pfn_cuCtxSetCurrent);
+    LOAD_SYM(cuModuleLoadData, cuModuleLoadData, pfn_cuModuleLoadData);
+    LOAD_SYM(cuModuleUnload, cuModuleUnload, pfn_cuModuleUnload);
+    LOAD_SYM(cuModuleGetFunction, cuModuleGetFunction, pfn_cuModuleGetFunction);
+    LOAD_SYM(cuStreamCreate, cuStreamCreate, pfn_cuStreamCreate);
+    LOAD_SYM(cuStreamDestroy_v2, cuStreamDestroy_v2, pfn_cuStreamDestroy);
+    LOAD_SYM(cuStreamSynchronize, cuStreamSynchronize, pfn_cuStreamSynchronize);
+    LOAD_SYM(cuMemAlloc_v2, cuMemAlloc_v2, pfn_cuMemAlloc);
+    LOAD_SYM(cuMemFree_v2, cuMemFree_v2, pfn_cuMemFree);
+    LOAD_SYM(cuMemAllocHost_v2, cuMemAllocHost_v2, pfn_cuMemAllocHost);
+    LOAD_SYM(cuMemFreeHost, cuMemFreeHost, pfn_cuMemFreeHost);
+    LOAD_SYM(cuMemcpyHtoDAsync_v2, cuMemcpyHtoDAsync_v2, pfn_cuMemcpyHtoDAsync);
+    LOAD_SYM(cuMemcpyDtoHAsync_v2, cuMemcpyDtoHAsync_v2, pfn_cuMemcpyDtoHAsync);
+    LOAD_SYM(cuMemcpyDtoDAsync_v2, cuMemcpyDtoDAsync_v2, pfn_cuMemcpyDtoDAsync);
+    LOAD_SYM(cuMemsetD8Async, cuMemsetD8Async, pfn_cuMemsetD8Async);
+    LOAD_SYM(cuMemsetD32Async, cuMemsetD32Async, pfn_cuMemsetD32Async);
+    LOAD_SYM(cuLaunchKernel, cuLaunchKernel, pfn_cuLaunchKernel);
     #undef LOAD_SYM
 
-    g_cu264_cu.cuStreamBeginCapture_v2 = (pfn_cuStreamBeginCapture)dlsym(so, "cuStreamBeginCapture_v2");
-    g_cu264_cu.cuStreamEndCapture = (pfn_cuStreamEndCapture)dlsym(so, "cuStreamEndCapture");
-    g_cu264_cu.cuGraphInstantiate_v2 = (pfn_cuGraphInstantiate)dlsym(so, "cuGraphInstantiate_v2");
+    g_cu264_cu.cuStreamBeginCapture_v2 = (pfn_cuStreamBeginCapture)cu264_cuda_sym(so, "cuStreamBeginCapture_v2");
+    g_cu264_cu.cuStreamEndCapture = (pfn_cuStreamEndCapture)cu264_cuda_sym(so, "cuStreamEndCapture");
+    g_cu264_cu.cuGraphInstantiate_v2 = (pfn_cuGraphInstantiate)cu264_cuda_sym(so, "cuGraphInstantiate_v2");
     if (!g_cu264_cu.cuGraphInstantiate_v2) {
-        g_cu264_cu.cuGraphInstantiate_v2 = (pfn_cuGraphInstantiate)dlsym(so, "cuGraphInstantiate");
+        g_cu264_cu.cuGraphInstantiate_v2 = (pfn_cuGraphInstantiate)cu264_cuda_sym(so, "cuGraphInstantiate");
     }
-    g_cu264_cu.cuGraphLaunch = (pfn_cuGraphLaunch)dlsym(so, "cuGraphLaunch");
-    g_cu264_cu.cuGraphDestroy = (pfn_cuGraphDestroy)dlsym(so, "cuGraphDestroy");
-    g_cu264_cu.cuGraphExecDestroy = (pfn_cuGraphExecDestroy)dlsym(so, "cuGraphExecDestroy");
+    g_cu264_cu.cuGraphLaunch = (pfn_cuGraphLaunch)cu264_cuda_sym(so, "cuGraphLaunch");
+    g_cu264_cu.cuGraphDestroy = (pfn_cuGraphDestroy)cu264_cuda_sym(so, "cuGraphDestroy");
+    g_cu264_cu.cuGraphExecDestroy = (pfn_cuGraphExecDestroy)cu264_cuda_sym(so, "cuGraphExecDestroy");
     g_cu264_cu.has_graphs = (
         g_cu264_cu.cuStreamBeginCapture_v2 &&
         g_cu264_cu.cuStreamEndCapture &&
@@ -91,14 +142,14 @@ int cu264_load_cuda(void) {
         g_cu264_cu.cuGraphExecDestroy
     ) ? 1 : 0;
 
-    g_cu264_cu.cuEventCreate = (pfn_cuEventCreate)dlsym(so, "cuEventCreate");
-    g_cu264_cu.cuEventDestroy_v2 = (pfn_cuEventDestroy)dlsym(so, "cuEventDestroy_v2");
+    g_cu264_cu.cuEventCreate = (pfn_cuEventCreate)cu264_cuda_sym(so, "cuEventCreate");
+    g_cu264_cu.cuEventDestroy_v2 = (pfn_cuEventDestroy)cu264_cuda_sym(so, "cuEventDestroy_v2");
     if (!g_cu264_cu.cuEventDestroy_v2) {
-        g_cu264_cu.cuEventDestroy_v2 = (pfn_cuEventDestroy)dlsym(so, "cuEventDestroy");
+        g_cu264_cu.cuEventDestroy_v2 = (pfn_cuEventDestroy)cu264_cuda_sym(so, "cuEventDestroy");
     }
-    g_cu264_cu.cuEventRecord = (pfn_cuEventRecord)dlsym(so, "cuEventRecord");
-    g_cu264_cu.cuEventSynchronize = (pfn_cuEventSynchronize)dlsym(so, "cuEventSynchronize");
-    g_cu264_cu.cuStreamWaitEvent = (pfn_cuStreamWaitEvent)dlsym(so, "cuStreamWaitEvent");
+    g_cu264_cu.cuEventRecord = (pfn_cuEventRecord)cu264_cuda_sym(so, "cuEventRecord");
+    g_cu264_cu.cuEventSynchronize = (pfn_cuEventSynchronize)cu264_cuda_sym(so, "cuEventSynchronize");
+    g_cu264_cu.cuStreamWaitEvent = (pfn_cuStreamWaitEvent)cu264_cuda_sym(so, "cuStreamWaitEvent");
     g_cu264_cu.has_events = (
         g_cu264_cu.cuEventCreate &&
         g_cu264_cu.cuEventDestroy_v2 &&
@@ -106,20 +157,28 @@ int cu264_load_cuda(void) {
         g_cu264_cu.cuEventSynchronize
     ) ? 1 : 0;
 
-    g_cu264_cu.cuDevicePrimaryCtxRetain = (pfn_cuDevicePrimaryCtxRetain)dlsym(so, "cuDevicePrimaryCtxRetain");
-    g_cu264_cu.cuDevicePrimaryCtxRelease_v2 = (pfn_cuDevicePrimaryCtxRelease)dlsym(so, "cuDevicePrimaryCtxRelease_v2");
+    g_cu264_cu.cuDevicePrimaryCtxRetain = (pfn_cuDevicePrimaryCtxRetain)cu264_cuda_sym(so, "cuDevicePrimaryCtxRetain");
+    g_cu264_cu.cuDevicePrimaryCtxRelease_v2 = (pfn_cuDevicePrimaryCtxRelease)cu264_cuda_sym(so, "cuDevicePrimaryCtxRelease_v2");
     if (!g_cu264_cu.cuDevicePrimaryCtxRelease_v2) {
-        g_cu264_cu.cuDevicePrimaryCtxRelease_v2 = (pfn_cuDevicePrimaryCtxRelease)dlsym(so, "cuDevicePrimaryCtxRelease");
+        g_cu264_cu.cuDevicePrimaryCtxRelease_v2 = (pfn_cuDevicePrimaryCtxRelease)cu264_cuda_sym(so, "cuDevicePrimaryCtxRelease");
     }
-    g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2 = (pfn_cuDevicePrimaryCtxSetFlags)dlsym(so, "cuDevicePrimaryCtxSetFlags_v2");
+    g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2 = (pfn_cuDevicePrimaryCtxSetFlags)cu264_cuda_sym(so, "cuDevicePrimaryCtxSetFlags_v2");
     if (!g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2) {
-        g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2 = (pfn_cuDevicePrimaryCtxSetFlags)dlsym(so, "cuDevicePrimaryCtxSetFlags");
+        g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2 = (pfn_cuDevicePrimaryCtxSetFlags)cu264_cuda_sym(so, "cuDevicePrimaryCtxSetFlags");
     }
     g_cu264_cu.has_primary_ctx = (g_cu264_cu.cuDevicePrimaryCtxRetain && g_cu264_cu.cuDevicePrimaryCtxRelease_v2) ? 1 : 0;
 
-    if (g_cu264_cu.cuInit(0) != 0) return 0;
+    if (g_cu264_cu.cuInit(0) != 0) {
+        cu264_cuda_close(so);
+        memset(&g_cu264_cu, 0, sizeof(g_cu264_cu));
+        return 0;
+    }
     int cnt = 0;
-    if (g_cu264_cu.cuDeviceGetCount(&cnt) != 0 || cnt <= 0) return 0;
+    if (g_cu264_cu.cuDeviceGetCount(&cnt) != 0 || cnt <= 0) {
+        cu264_cuda_close(so);
+        memset(&g_cu264_cu, 0, sizeof(g_cu264_cu));
+        return 0;
+    }
     g_cu264_cu.so = so;
     g_cu264_cu.ready = 1;
     return 1;

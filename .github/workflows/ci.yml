@@ -56,3 +56,34 @@ jobs:
               verify(f"VLC{idx}", pairs, reserved={"0": 2, "1": 2, "2": 1}[idx])
           print("All CAVLC prefix tables verified cleanly.")
           EOF
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure & Build (MSVC + CMake)
+        shell: cmd
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify MSVC C11 linkage against cu264.dll and cu264_static.lib
+        shell: cmd
+        run: |
+          cmake --install build --config Release --prefix stage
+          if not exist stage\bin\cu264.exe exit /b 1
+          if not exist stage\bin\cu264.dll exit /b 1
+          if not exist stage\lib\cu264.lib exit /b 1
+          if not exist stage\lib\cu264_static.lib exit /b 1
+          stage\bin\cu264.exe --help
+          echo #include ^<cu264.h^> > link_test.c
+          echo int main(void) { Cu264EncConfig c; cu264_enc_config_default(^&c, 1280, 720, 60, 4500); return c.width == 1280 ? 0 : 1; } >> link_test.c
+          cl /nologo /std:c11 /W4 /WX link_test.c /Istage\include stage\lib\cu264_static.lib /link /OUT:link_static.exe
+          link_static.exe
+          cl /nologo /std:c11 /W4 /WX /DCU264_DLL link_test.c /Istage\include stage\lib\cu264.lib /link /OUT:link_dll.exe
+          copy /Y stage\bin\cu264.dll .
+          link_dll.exe

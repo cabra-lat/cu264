@@ -6,6 +6,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +30,7 @@ static int compute_rbsp_bits(const uint8_t *rbsp, int rbsp_len) {
     while (i >= 0 && rbsp[i] == 0) i--;
     if (i < 0) return 0;
     uint8_t b = rbsp[i];
-    int tz = __builtin_ctz((unsigned)b); // 0..7 from LSB
+    int tz = cu264_ctz32((unsigned)b); // 0..7 from LSB
     return i * 8 + (7 - tz);
 }
 

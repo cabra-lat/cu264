@@ -2,6 +2,13 @@
 *.a
 *.so
 *.so.*
+*.dll
+*.dll.a
+*.lib
+*.exp
+*.exe
+*.obj
+build/
 cu264
 cu264_cli
 result

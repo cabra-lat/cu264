@@ -32,7 +32,25 @@ stdenv.mkDerivation {
   checkPhase = ''
     runHook preCheck
     ${stdenv.cc.targetPrefix}cc -std=c11 -Wall -Wextra -Werror -Iinclude -fsyntax-only include/cu264.h
-    ./cu264 --help >/dev/null 2>&1
+    ${if stdenv.hostPlatform.isWindows then ''
+      test -f cu264.exe
+      test -f cu264.dll
+      test -f libcu264.dll.a
+      test -f libcu264.a
+      cat > /tmp/win_link.c <<'CEOF'
+      #include <cu264.h>
+      int main(void) {
+          Cu264EncConfig c;
+          cu264_enc_config_default(&c, 1280, 720, 60, 4500);
+          return c.width == 1280 ? 0 : 1;
+      }
+      CEOF
+      ${stdenv.cc.targetPrefix}cc -std=c11 -Wall -Wextra -Werror -DCU264_DLL /tmp/win_link.c -Iinclude -L. -lcu264 -o /tmp/win_dll.exe
+      ${stdenv.cc.targetPrefix}cc -std=c11 -Wall -Wextra -Werror /tmp/win_link.c -Iinclude libcu264.a -lm -o /tmp/win_static.exe
+      rm -f /tmp/win_link.c /tmp/win_dll.exe /tmp/win_static.exe
+    '' else ''
+      ./cu264 --help >/dev/null 2>&1
+    ''}
     python3 - <<'EOF'
     import re
     from pathlib import Path
@@ -58,12 +76,12 @@ stdenv.mkDerivation {
     longDescription = ''
       cu264 is a lightweight C and embedded sm_50 PTX implementation of H.264
       Constrained Baseline (CAVLC) for NVIDIA GPUs without hardware NVENC/NVDEC
-      silicon (e.g. GeForce 940MX, MX150, GT 1030). It resolves libcuda.so.1 via
-      dlopen at runtime (including NixOS /run/opengl-driver/lib/libcuda.so.1)
+      silicon (e.g. GeForce 940MX, MX150, GT 1030). It resolves libcuda.so.1
+      via dlopen on Linux/NixOS/WSL2 and nvcuda.dll via LoadLibrary on Windows
       with zero CUDA Toolkit build or runtime dependencies.
     '';
     license = lib.licenses.gpl2Plus;
-    platforms = [ "x86_64-linux" ];
+    platforms = [ "x86_64-linux" "x86_64-windows" ];
     mainProgram = "cu264";
   };
 }

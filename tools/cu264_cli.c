@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

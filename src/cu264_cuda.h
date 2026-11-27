@@ -9,7 +9,59 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* ── Minimal CUDA Driver API ABI (loaded dynamically via dlopen("libcuda.so.1")) ── */
+/* ── Minimal CUDA Driver API ABI (`libcuda.so.1` on POSIX / `nvcuda.dll` on Windows) ── */
+#ifdef _WIN32
+#define CU264_CUDAAPI __stdcall
+#else
+#define CU264_CUDAAPI
+#endif
+
+#if defined(_MSC_VER) && !defined(__cplusplus) && (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 199901L)
+#ifndef inline
+#define inline __inline
+#endif
+#endif
+
+#ifdef _MSC_VER
+#include <intrin.h>
+static __inline int cu264_clz32(uint32_t x) {
+    unsigned long idx = 0;
+    return _BitScanReverse(&idx, (unsigned long)x) ? (int)(31u - idx) : 32;
+}
+static __inline int cu264_ctz32(uint32_t x) {
+    unsigned long idx = 0;
+    return _BitScanForward(&idx, (unsigned long)x) ? (int)idx : 32;
+}
+#elif defined(__GNUC__) || defined(__clang__)
+static inline int cu264_clz32(uint32_t x) {
+    return x ? __builtin_clz(x) : 32;
+}
+static inline int cu264_ctz32(uint32_t x) {
+    return x ? __builtin_ctz(x) : 32;
+}
+#else
+static inline int cu264_clz32(uint32_t x) {
+    if (!x) return 32;
+    int n = 0;
+    if ((x & 0xFFFF0000u) == 0) { n += 16; x <<= 16; }
+    if ((x & 0xFF000000u) == 0) { n += 8;  x <<= 8;  }
+    if ((x & 0xF0000000u) == 0) { n += 4;  x <<= 4;  }
+    if ((x & 0xC0000000u) == 0) { n += 2;  x <<= 2;  }
+    if ((x & 0x80000000u) == 0) { n += 1; }
+    return n;
+}
+static inline int cu264_ctz32(uint32_t x) {
+    if (!x) return 32;
+    int n = 0;
+    if ((x & 0x0000FFFFu) == 0) { n += 16; x >>= 16; }
+    if ((x & 0x000000FFu) == 0) { n += 8;  x >>= 8;  }
+    if ((x & 0x0000000Fu) == 0) { n += 4;  x >>= 4;  }
+    if ((x & 0x00000003u) == 0) { n += 2;  x >>= 2;  }
+    if ((x & 0x00000001u) == 0) { n += 1; }
+    return n;
+}
+#endif
+
 typedef int CUresult;
 typedef int CUdevice;
 typedef struct CUctx_st *CUcontext;
@@ -38,47 +90,47 @@ typedef uint64_t CUdeviceptr;
 #define CU264_MEF_SLOW_RDO   (1 << 9)  /* relaxed split / intra RDO thresholds */
 #define CU264_PF_NO_AQ       (1 << 8)  /* OR'd into qp arg of k_pframe_encode_mb */
 
-typedef CUresult (*pfn_cuInit)(unsigned int);
-typedef CUresult (*pfn_cuDeviceGetCount)(int *);
-typedef CUresult (*pfn_cuDeviceGet)(CUdevice *, int);
-typedef CUresult (*pfn_cuDeviceGetName)(char *, int, CUdevice);
-typedef CUresult (*pfn_cuCtxCreate)(CUcontext *, unsigned int, CUdevice);
-typedef CUresult (*pfn_cuCtxDestroy)(CUcontext);
-typedef CUresult (*pfn_cuCtxSetCurrent)(CUcontext);
-typedef CUresult (*pfn_cuModuleLoadData)(CUmodule *, const void *);
-typedef CUresult (*pfn_cuModuleUnload)(CUmodule);
-typedef CUresult (*pfn_cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
-typedef CUresult (*pfn_cuStreamCreate)(CUstream *, unsigned int);
-typedef CUresult (*pfn_cuStreamDestroy)(CUstream);
-typedef CUresult (*pfn_cuStreamSynchronize)(CUstream);
-typedef CUresult (*pfn_cuMemAlloc)(CUdeviceptr *, size_t);
-typedef CUresult (*pfn_cuMemFree)(CUdeviceptr);
-typedef CUresult (*pfn_cuMemAllocHost)(void **, size_t);
-typedef CUresult (*pfn_cuMemFreeHost)(void *);
-typedef CUresult (*pfn_cuMemcpyHtoDAsync)(CUdeviceptr, const void *, size_t, CUstream);
-typedef CUresult (*pfn_cuMemcpyDtoHAsync)(void *, CUdeviceptr, size_t, CUstream);
-typedef CUresult (*pfn_cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
-typedef CUresult (*pfn_cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
-typedef CUresult (*pfn_cuMemsetD32Async)(CUdeviceptr, unsigned int, size_t, CUstream);
-typedef CUresult (*pfn_cuLaunchKernel)(
+typedef CUresult (CU264_CUDAAPI *pfn_cuInit)(unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDeviceGetCount)(int *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDeviceGet)(CUdevice *, int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDeviceGetName)(char *, int, CUdevice);
+typedef CUresult (CU264_CUDAAPI *pfn_cuCtxCreate)(CUcontext *, unsigned int, CUdevice);
+typedef CUresult (CU264_CUDAAPI *pfn_cuCtxDestroy)(CUcontext);
+typedef CUresult (CU264_CUDAAPI *pfn_cuCtxSetCurrent)(CUcontext);
+typedef CUresult (CU264_CUDAAPI *pfn_cuModuleLoadData)(CUmodule *, const void *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuModuleUnload)(CUmodule);
+typedef CUresult (CU264_CUDAAPI *pfn_cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuStreamCreate)(CUstream *, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuStreamDestroy)(CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuStreamSynchronize)(CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemAlloc)(CUdeviceptr *, size_t);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemFree)(CUdeviceptr);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemAllocHost)(void **, size_t);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemFreeHost)(void *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemcpyHtoDAsync)(CUdeviceptr, const void *, size_t, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemcpyDtoHAsync)(void *, CUdeviceptr, size_t, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemsetD32Async)(CUdeviceptr, unsigned int, size_t, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuLaunchKernel)(
     CUfunction,
     unsigned int, unsigned int, unsigned int,
     unsigned int, unsigned int, unsigned int,
     unsigned int, CUstream, void **, void **);
-typedef CUresult (*pfn_cuStreamBeginCapture)(CUstream, unsigned int);
-typedef CUresult (*pfn_cuStreamEndCapture)(CUstream, CUgraph *);
-typedef CUresult (*pfn_cuGraphInstantiate)(CUgraphExec *, CUgraph, CUgraphNode *, char *, size_t);
-typedef CUresult (*pfn_cuGraphLaunch)(CUgraphExec, CUstream);
-typedef CUresult (*pfn_cuGraphDestroy)(CUgraph);
-typedef CUresult (*pfn_cuGraphExecDestroy)(CUgraphExec);
-typedef CUresult (*pfn_cuEventCreate)(CUevent *, unsigned int);
-typedef CUresult (*pfn_cuEventDestroy)(CUevent);
-typedef CUresult (*pfn_cuEventRecord)(CUevent, CUstream);
-typedef CUresult (*pfn_cuEventSynchronize)(CUevent);
-typedef CUresult (*pfn_cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
-typedef CUresult (*pfn_cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
-typedef CUresult (*pfn_cuDevicePrimaryCtxRelease)(CUdevice);
-typedef CUresult (*pfn_cuDevicePrimaryCtxSetFlags)(CUdevice, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuStreamBeginCapture)(CUstream, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuStreamEndCapture)(CUstream, CUgraph *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphInstantiate)(CUgraphExec *, CUgraph, CUgraphNode *, char *, size_t);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphLaunch)(CUgraphExec, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphDestroy)(CUgraph);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphExecDestroy)(CUgraphExec);
+typedef CUresult (CU264_CUDAAPI *pfn_cuEventCreate)(CUevent *, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuEventDestroy)(CUevent);
+typedef CUresult (CU264_CUDAAPI *pfn_cuEventRecord)(CUevent, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuEventSynchronize)(CUevent);
+typedef CUresult (CU264_CUDAAPI *pfn_cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDevicePrimaryCtxRelease)(CUdevice);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDevicePrimaryCtxSetFlags)(CUdevice, unsigned int);
 
 typedef struct {
     void *so;
