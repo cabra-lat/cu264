@@ -37,7 +37,8 @@ static void usage(const char *prog) {
         "            [--pix-fmt auto|nv12|yuv420p|i420|y4m] [--preset medium] [--profile baseline]\n"
         "            [--device N] [--no-deblock] [--no-halfpel] [--no-p-intra]\n"
         "  %s decode -i <in.h264|-> -o <out|-> [--nv12 | --y4m] [--fps 30] [--device N]\n"
-        "  %s bench [-w 1280] [-h 720] [-n 120] [--preset medium] [--profile baseline] [--device N] [--zero-copy]\n"
+        "  %s bench [-w 1280] [-h 720] [-n 120] [--fps 60] [--bitrate 5000]\n"
+        "           [--preset medium] [--profile baseline] [--device N] [--zero-copy] [--pacing]\n"
         "\nPresets:  ultrafast, superfast, veryfast, faster, fast, medium (default), slow\n"
         "Profiles: baseline (Constrained Baseline, default)\n"
         "Input:    Raw NV12, YUV420p/I420, or YUV4MPEG2 (.y4m, auto-detected on files & stdin)\n",
@@ -148,7 +149,7 @@ static int cmd_probe(int argc, char **argv) {
     int cnt = cu264_device_count();
     int ok = cu264_probe_device(dev_id, name, (int)sizeof(name));
     if (ok) {
-        printf("cu264: READY (GPU: %s, 12 CUDA kernels loaded, visible GPUs: %d)\n",
+        printf("cu264: READY (GPU: %s, 16 CUDA kernels loaded, visible GPUs: %d)\n",
                name[0] ? name : "NVIDIA CUDA", cnt);
         return 0;
     }
@@ -531,24 +532,45 @@ static void fill_bench_frame(uint8_t *y_buf, uint8_t *uv_buf, int w, int h, int 
     }
 }
 
+static int cmp_double_asc(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static double sorted_pct(const double *sorted, int count, double p) {
+    if (count <= 0) return 0.0;
+    int idx = (int)(p * (double)(count - 1) + 0.5);
+    if (idx < 0) idx = 0;
+    if (idx >= count) idx = count - 1;
+    return sorted[idx];
+}
+
 static int cmd_bench(int argc, char **argv) {
-    int w = 1280, h = 720, n = 120, dev_id = -1, zero_copy = 0;
+    int w = 1280, h = 720, n = 120, fps = 60, bitrate = 5000, dev_id = -1, zero_copy = 0, pacing = 0;
     const char *preset_name = "medium", *profile_name = "baseline";
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-w") && i + 1 < argc) w = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-h") && i + 1 < argc) h = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--bitrate") && i + 1 < argc) bitrate = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--preset") && i + 1 < argc) preset_name = argv[++i];
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile_name = argv[++i];
         else if (!strcmp(argv[i], "--device") && i + 1 < argc) dev_id = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--zero-copy")) zero_copy = 1;
+        else if (!strcmp(argv[i], "--pacing") || !strcmp(argv[i], "--livestream")) pacing = 1;
         else { fprintf(stderr, "Unknown bench option '%s'\n", argv[i]); usage(argv[0]); return 1; }
+    }
+    if (n <= 0 || fps <= 0 || bitrate < 200) {
+        fprintf(stderr, "Invalid bench parameters (n=%d, fps=%d, bitrate=%d)\n", n, fps, bitrate);
+        return 1;
     }
     char gname[128] = {0};
     if (!cu264_probe_device(dev_id, gname, sizeof(gname))) { fprintf(stderr, "CUDA GPU unavailable\n"); return 1; }
 
     Cu264EncConfig cfg;
-    cu264_enc_config_default(&cfg, w, h, 60, 5000);
+    cu264_enc_config_default(&cfg, w, h, fps, bitrate);
     cfg.device_id = dev_id;
     if (cu264_enc_config_preset(&cfg, preset_name) != 0) {
         fprintf(stderr, "Unknown --preset '%s' (supported: ultrafast, superfast, veryfast, faster, fast, medium, slow)\n", preset_name);
@@ -565,12 +587,26 @@ static int cmd_bench(int argc, char **argv) {
     size_t y_sz = (size_t)w * h, uv_sz = y_sz / 2;
     uint8_t *y_buf = (uint8_t *)malloc(y_sz);
     uint8_t *uv_buf = (uint8_t *)malloc(uv_sz);
+    double *enc_ms_arr = pacing ? (double *)malloc((size_t)n * sizeof(double)) : NULL;
+    double *enc_gpu_arr = pacing ? (double *)malloc((size_t)n * sizeof(double)) : NULL;
+    double *enc_pack_arr = pacing ? (double *)malloc((size_t)n * sizeof(double)) : NULL;
+    int *frame_bytes_arr = pacing ? (int *)malloc((size_t)n * sizeof(int)) : NULL;
+    int *frame_idr_arr = pacing ? (int *)malloc((size_t)n * sizeof(int)) : NULL;
+    if (!y_buf || !uv_buf || (pacing && (!enc_ms_arr || !enc_gpu_arr || !enc_pack_arr || !frame_bytes_arr || !frame_idr_arr))) {
+        fprintf(stderr, "bench host allocation failed\n");
+        free(enc_ms_arr); free(enc_gpu_arr); free(enc_pack_arr);
+        free(frame_bytes_arr); free(frame_idr_arr);
+        free(y_buf); free(uv_buf);
+        cu264_dec_destroy(dec);
+        cu264_enc_destroy(enc);
+        return 1;
+    }
 
     void *seed_dec[3] = {NULL, NULL, NULL};
     Cu264DecDevFrame seed_df[3];
     if (zero_copy) {
         Cu264EncConfig scfg;
-        cu264_enc_config_default(&scfg, w, h, 60, 20000);
+        cu264_enc_config_default(&scfg, w, h, fps, 20000);
         scfg.device_id = dev_id;
         void *senc = cu264_enc_create(&scfg);
         if (!senc) { fprintf(stderr, "seed enc failed\n"); return 1; }
@@ -627,17 +663,77 @@ static int cmd_bench(int argc, char **argv) {
                 dparse += df.parse_ms; dgpu += df.gpu_ms;
             }
         }
+        if (pacing) {
+            enc_gpu_arr[f] = es.gpu_ms;
+            enc_pack_arr[f] = es.pack_ms;
+            enc_ms_arr[f] = es.gpu_ms + es.pack_ms;
+            frame_bytes_arr[f] = es.bytes;
+            frame_idr_arr[f] = es.is_idr;
+        }
         total_bytes += (size_t)es.bytes;
     }
 
     int wn = (n > 2) ? (n - 2) : n;
-    printf("GPU: %s (%dx%d x %d frames, preset=%s, profile=%s%s)\n",
-           gname, w, h, n, preset_name, profile_name, zero_copy ? ", zero-copy" : "");
+    printf("GPU: %s (%dx%d @ %dfps x %d frames, target=%d kbps, preset=%s, profile=%s%s)\n",
+           gname, w, h, fps, n, bitrate, preset_name, profile_name, zero_copy ? ", zero-copy" : "");
     printf("Encode v2: GPU=%.2fms + CAVLC=%.2fms = %.2fms/frame (%.1f FPS) | %.1f kbps\n",
            egpu / wn, epack / wn, (egpu + epack) / wn, 1000.0 * wn / (egpu + epack),
-           (total_bytes * 8.0) / ((double)n / 60.0) / 1000.0);
+           (total_bytes * 8.0) / ((double)n / (double)fps) / 1000.0);
     printf("Decode v1: Parse=%.2fms + GPU=%.2fms = %.2fms/frame (%.1f FPS)\n",
            dparse / wn, dgpu / wn, (dparse + dgpu) / wn, 1000.0 * wn / (dparse + dgpu));
+
+    if (pacing) {
+        int start = (n > 1) ? 1 : 0;
+        int sn = n - start;
+        double *sorted = (double *)malloc((size_t)sn * sizeof(double));
+        if (sorted) {
+            double budget = 1000.0 / (double)fps;
+            int over_1x = 0, over_2x = 0, idr_cnt = 0, p_cnt = 0;
+            double idr_sum = 0.0, idr_max = 0.0, p_sum = 0.0, p_max = 0.0;
+            for (int f = start; f < n; f++) {
+                double ms = enc_ms_arr[f];
+                sorted[f - start] = ms;
+                if (ms > budget) over_1x++;
+                if (ms > budget * 2.0) over_2x++;
+                if (frame_idr_arr[f]) {
+                    idr_sum += ms;
+                    if (ms > idr_max) idr_max = ms;
+                    idr_cnt++;
+                } else {
+                    p_sum += ms;
+                    if (ms > p_max) p_max = ms;
+                    p_cnt++;
+                }
+            }
+            qsort(sorted, (size_t)sn, sizeof(double), cmp_double_asc);
+            double min_wkbps = 0.0, max_wkbps = 0.0;
+            if (n >= fps) {
+                size_t win_bytes = 0;
+                for (int f = 0; f < fps; f++) win_bytes += (size_t)frame_bytes_arr[f];
+                min_wkbps = max_wkbps = (double)win_bytes * 8.0 / 1000.0;
+                for (int f = fps; f < n; f++) {
+                    win_bytes += (size_t)frame_bytes_arr[f] - (size_t)frame_bytes_arr[f - fps];
+                    double wk = (double)win_bytes * 8.0 / 1000.0;
+                    if (wk < min_wkbps) min_wkbps = wk;
+                    if (wk > max_wkbps) max_wkbps = wk;
+                }
+            } else {
+                min_wkbps = max_wkbps = (total_bytes * 8.0) / ((double)n / (double)fps) / 1000.0;
+            }
+            printf("Pacing (f>=%d): p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms | f0=%.2fms | "
+                   ">%.1fms:%d/%d >%.1fms:%d/%d | CBR_1s=[%.0f..%.0f] kbps\n",
+                   start,
+                   sorted_pct(sorted, sn, 0.50), sorted_pct(sorted, sn, 0.95),
+                   sorted_pct(sorted, sn, 0.99), sorted[sn - 1], enc_ms_arr[0],
+                   budget, over_1x, sn, budget * 2.0, over_2x, sn, min_wkbps, max_wkbps);
+            printf("Breakdown: P(n=%d) avg=%.2fms max=%.2fms | Periodic_IDR(n=%d) avg=%.2fms max=%.2fms\n",
+                   p_cnt, p_cnt ? (p_sum / p_cnt) : 0.0, p_max,
+                   idr_cnt, idr_cnt ? (idr_sum / idr_cnt) : 0.0, idr_max);
+            free(sorted);
+        }
+        free(enc_ms_arr); free(enc_gpu_arr); free(enc_pack_arr);
+        free(frame_bytes_arr); free(frame_idr_arr);
+    }
 
     for (int k = 0; k < 3; k++) if (seed_dec[k]) cu264_dec_destroy(seed_dec[k]);
     cu264_dec_destroy(dec);

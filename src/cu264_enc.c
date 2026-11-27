@@ -17,12 +17,12 @@
 #include "cu264_cuda.h"
 #include "cu264_tables.h"
 
-/* Lightweight BitWriter matching nv_h264_enc.c */
+/* Lightweight BitWriter matching nv_h264_enc.c (64-bit accumulator) */
 typedef struct {
     uint8_t *buf;
     int      cap;
     int      len;
-    uint32_t acc;
+    uint64_t acc;
     int      bits_in_acc;
     int      zero_run;
     int      epb_enabled;
@@ -49,27 +49,49 @@ static inline void bw_emit_byte(Cu264BitWriter *bw, uint8_t b) {
     }
 }
 
-static inline void bw_put_bits(Cu264BitWriter *bw, uint32_t val, int n) {
-    while (n > 0) {
-        int space = 32 - bw->bits_in_acc;
-        int take = (n < space) ? n : space;
-        uint32_t part = (val >> (n - take)) & ((take == 32) ? 0xFFFFFFFFu : ((1u << take) - 1u));
-        bw->acc = (bw->acc << take) | part;
-        bw->bits_in_acc += take;
-        n -= take;
-        while (bw->bits_in_acc >= 8) {
-            bw->bits_in_acc -= 8;
-            uint8_t out_b = (uint8_t)((bw->acc >> bw->bits_in_acc) & 0xFFu);
-            bw_emit_byte(bw, out_b);
-        }
+static inline void bw_flush_bytes(Cu264BitWriter *bw) {
+    while (bw->bits_in_acc >= 32 && bw->epb_enabled && bw->zero_run == 0 && bw->len + 4 <= bw->cap) {
+        uint32_t w = (uint32_t)(bw->acc >> (bw->bits_in_acc - 32));
+        if (((w - 0x01010101u) & ~w & 0x80808080u) != 0) break;
+        uint8_t *dst = bw->buf + bw->len;
+        dst[0] = (uint8_t)(w >> 24);
+        dst[1] = (uint8_t)(w >> 16);
+        dst[2] = (uint8_t)(w >> 8);
+        dst[3] = (uint8_t)w;
+        bw->len += 4;
+        bw->bits_in_acc -= 32;
     }
+    while (bw->bits_in_acc >= 8) {
+        bw->bits_in_acc -= 8;
+        uint8_t out_b = (uint8_t)((bw->acc >> bw->bits_in_acc) & 0xFFu);
+        bw_emit_byte(bw, out_b);
+    }
+}
+
+static inline void bw_put_bits(Cu264BitWriter *bw, uint32_t val, int n) {
+    if (n <= 0) return;
+    if (bw->bits_in_acc + n > 64) bw_flush_bytes(bw);
+    if (n == 32) {
+        bw->acc = (bw->acc << 32) | (uint64_t)val;
+        bw->bits_in_acc += 32;
+        bw_flush_bytes(bw);
+        return;
+    }
+    uint64_t mask = (1ULL << n) - 1ULL;
+    bw->acc = (bw->acc << n) | ((uint64_t)val & mask);
+    bw->bits_in_acc += n;
+    if (bw->bits_in_acc >= 32) bw_flush_bytes(bw);
 }
 
 static inline void bw_put_ue(Cu264BitWriter *bw, uint32_t v) {
     uint32_t x = v + 1u;
     int bits = 32 - cu264_clz32(x);
-    if (bits > 1) bw_put_bits(bw, 0, bits - 1);
-    bw_put_bits(bw, x, bits);
+    if (bits <= 16) {
+        bw_put_bits(bw, x, 2 * bits - 1);
+    } else {
+        bw_put_bits(bw, 0, bits - 1);
+        bw_put_bits(bw, x, bits);
+    }
 }
 
 static inline void bw_put_se(Cu264BitWriter *bw, int v) {
@@ -93,9 +115,29 @@ static inline void bw_start_nal(Cu264BitWriter *bw, uint8_t nal_header) {
 static inline void bw_rbsp_trailing(Cu264BitWriter *bw) {
     bw_put_bits(bw, 1, 1);
     if (bw->bits_in_acc > 0) {
-        bw_put_bits(bw, 0, 8 - bw->bits_in_acc);
+        int rem = bw->bits_in_acc & 7;
+        if (rem > 0) bw_put_bits(bw, 0, 8 - rem);
+        bw_flush_bytes(bw);
     }
     bw->epb_enabled = 0;
+}
+
+static inline void emit_cavlc_zero_block(Cu264BitWriter *bw, int nC) {
+    if (nC < 0) {
+        Cu264Vlc v = g_chroma_dc_ct_vlc[0][0];
+        bw_put_bits(bw, v.code, v.len);
+    } else if (nC < 2) {
+        Cu264Vlc v = g_coeff_token_vlc[0][0][0];
+        bw_put_bits(bw, v.code, v.len);
+    } else if (nC < 4) {
+        Cu264Vlc v = g_coeff_token_vlc[1][0][0];
+        bw_put_bits(bw, v.code, v.len);
+    } else if (nC < 8) {
+        Cu264Vlc v = g_coeff_token_vlc[2][0][0];
+        bw_put_bits(bw, v.code, v.len);
+    } else {
+        bw_put_bits(bw, 0x03, 6);
+    }
 }
 
 static int encode_cavlc_block(
@@ -105,16 +147,27 @@ static int encode_cavlc_block(
     int max_coeff,
     int nC
 ) {
-    int nz_pos[16];
+    int nz_pos[16], nz_val[16];
     int k = 0;
+    const int16_t *zs = z + start;
     for (int i = 0; i < max_coeff; i++) {
-        if (z[start + i] != 0) nz_pos[k++] = i;
+        int v = (int)zs[i];
+        if (v != 0) {
+            nz_pos[k] = i;
+            nz_val[k] = v;
+            k++;
+        }
     }
     int t1 = 0;
+    uint32_t t1_signs = 0;
     while (t1 < 3 && t1 < k) {
-        int v = z[start + nz_pos[k - 1 - t1]];
-        if (v == 1 || v == -1) t1++;
-        else break;
+        int v = nz_val[k - 1 - t1];
+        if (v == 1 || v == -1) {
+            t1_signs = (t1_signs << 1) | (uint32_t)(v < 0);
+            t1++;
+        } else {
+            break;
+        }
     }
 
     if (nC < 0) {
@@ -136,14 +189,11 @@ static int encode_cavlc_block(
 
     if (k == 0) return 0;
 
-    for (int i = 0; i < t1; i++) {
-        int v = z[start + nz_pos[k - 1 - i]];
-        bw_put_bits(bw, v < 0 ? 1u : 0u, 1);
-    }
+    if (t1 > 0) bw_put_bits(bw, t1_signs, t1);
 
     int suffix_len = (k > 10 && t1 < 3) ? 1 : 0;
     for (int i = t1; i < k; i++) {
-        int v = z[start + nz_pos[k - 1 - i]];
+        int v = nz_val[k - 1 - i];
         int level_code = (v > 0) ? (2 * v - 2) : (-2 * v - 1);
         if (i == t1 && t1 < 3) level_code -= 2;
 
@@ -173,9 +223,13 @@ static int encode_cavlc_block(
             suffix = rem;
         }
 
-        if (prefix > 0) bw_put_bits(bw, 0, prefix);
-        bw_put_bits(bw, 1, 1);
-        if (suffix_bits > 0) bw_put_bits(bw, (uint32_t)suffix, suffix_bits);
+        if (prefix < 15 && prefix + 1 + suffix_bits <= 30) {
+            bw_put_bits(bw, (1u << suffix_bits) | (uint32_t)suffix, prefix + 1 + suffix_bits);
+        } else {
+            if (prefix > 0) bw_put_bits(bw, 0, prefix);
+            bw_put_bits(bw, 1, 1);
+            if (suffix_bits > 0) bw_put_bits(bw, (uint32_t)suffix, suffix_bits);
+        }
 
         if (suffix_len == 0) suffix_len = 1;
         int av = v < 0 ? -v : v;
@@ -335,12 +389,20 @@ typedef struct {
     CUfunction fn_me;
     CUfunction fn_pframe;
     CUfunction fn_iframe;
+    CUfunction fn_iframe_persist;
+    CUfunction fn_iframe_i16_persist;
     CUfunction fn_pintra;
+    CUfunction fn_pintra_persist;
     CUfunction fn_aq_resolve;
     CUfunction fn_deblock;
+    CUfunction fn_deblock_persist;
     CUfunction fn_stage_yuv;
     CUfunction fn_stage_rgb;
 
+    int        persist_grid_iframe;
+    int        persist_grid_iframe_i16;
+    int        persist_grid_pintra;
+    int        persist_grid_deblock;
     int        rec_buf_idx;
     int        graphs_ready;
     CUgraphExec iframe_graph[2][2]; /* [rec_buf_idx][only_marked_intra] */
@@ -354,6 +416,7 @@ typedef struct {
     CUdeviceptr d_eff_qp;
     CUdeviceptr d_nz_blocks;
     CUdeviceptr d_scalar;
+    CUdeviceptr d_wave_state;
 
     uint8_t *h_src_y;
     uint8_t *h_src_uv;
@@ -366,6 +429,7 @@ typedef struct {
     uint8_t *nz_y, *nz_u, *nz_v;
     int16_t (*mvs)[2];
     uint8_t *mb_is_intra;
+    uint8_t *i4_top;
 } Cu264EncCtx;
 
 static uint8_t select_h264_level_idc(int mb_w, int mb_h, int fps, int bitrate_kbps) {
@@ -481,38 +545,18 @@ static inline void write_mb_qp_delta(Cu264BitWriter *bw, int mb_qp, int *prev_qp
     *prev_qp = mb_qp;
 }
 
-static int get_i4_mpm_enc(const Cu264EncMbMeta *h_meta, int mb_w, int mb_x, int mb_y, int bx4, int by4) {
-    int cur = mb_y * mb_w + mb_x;
-    int mode_a = -1, mode_b = -1;
-    if (bx4 > 0) {
-        mode_a = (int)h_meta[cur].i4_modes[enc_raster_to_z(bx4 - 1, by4)];
-    } else if (mb_x > 0) {
-        const Cu264EncMbMeta *ma = &h_meta[cur - 1];
-        mode_a = (ma->is_intra == 2) ? (int)ma->i4_modes[enc_raster_to_z(3, by4)] : 2;
-    }
-    if (by4 > 0) {
-        mode_b = (int)h_meta[cur].i4_modes[enc_raster_to_z(bx4, by4 - 1)];
-    } else if (mb_y > 0) {
-        const Cu264EncMbMeta *mb = &h_meta[cur - mb_w];
-        mode_b = (mb->is_intra == 2) ? (int)mb->i4_modes[enc_raster_to_z(bx4, 3)] : 2;
-    }
-    if (mode_a < 0 || mode_b < 0) return 2;
-    return (mode_a < mode_b) ? mode_a : mode_b;
-}
-
 static void write_chroma_residual(
     Cu264BitWriter *bw, Cu264EncCtx *c, const Cu264EncMbMeta *m,
     int mb_x, int mb_y, const int16_t *pblk
 ) {
-    static const int16_t zeros[16] = {0};
     int sc_stride = c->mb_w * 2;
     uint32_t mask = m->block_mask;
 
     if (m->cbp_chroma >= 1) {
         if (mask & (1u << 25)) { encode_cavlc_block(bw, pblk, 0, 4, -1); pblk += 16; }
-        else encode_cavlc_block(bw, zeros, 0, 4, -1);
+        else emit_cavlc_zero_block(bw, -1);
         if (mask & (1u << 26)) { encode_cavlc_block(bw, pblk, 0, 4, -1); pblk += 16; }
-        else encode_cavlc_block(bw, zeros, 0, 4, -1);
+        else emit_cavlc_zero_block(bw, -1);
     }
 
     if (m->cbp_chroma == 2) {
@@ -525,7 +569,7 @@ static void write_chroma_residual(
                 int nc = calc_nc(nz, sc_stride, gx, gy);
                 int tc = 0;
                 if (mask & (1u << (mask_base + b))) { tc = encode_cavlc_block(bw, pblk, 1, 15, nc); pblk += 16; }
-                else encode_cavlc_block(bw, zeros, 0, 15, nc);
+                else emit_cavlc_zero_block(bw, nc);
                 nz[gy * sc_stride + gx] = (uint8_t)tc;
             }
         }
@@ -535,7 +579,6 @@ static void write_chroma_residual(
 static void write_4x4_cbp_residual(
     Cu264BitWriter *bw, Cu264EncCtx *c, const Cu264EncMbMeta *m, int mb_x, int mb_y
 ) {
-    static const int16_t zeros[16] = {0};
     int sy_stride = c->mb_w * 4;
     const int16_t *pblk = &c->h_nz_blocks[m->coeff_offset * 16u];
     uint32_t mask = m->block_mask;
@@ -553,7 +596,7 @@ static void write_4x4_cbp_residual(
                 tc = encode_cavlc_block(bw, pblk, 0, 16, nc);
                 pblk += 16;
             } else {
-                encode_cavlc_block(bw, zeros, 0, 16, nc);
+                emit_cavlc_zero_block(bw, nc);
             }
             c->nz_y[gy * sy_stride + gx] = (uint8_t)tc;
         }
@@ -563,22 +606,30 @@ static void write_4x4_cbp_residual(
 }
 
 static void write_i4_mb_residual(
-    Cu264BitWriter *bw, Cu264EncCtx *c, const Cu264EncMbMeta *m, int mb_x, int mb_y, int mb_type_val, int *prev_qp
+    Cu264BitWriter *bw, Cu264EncCtx *c, const Cu264EncMbMeta *m, int mb_x, int mb_y,
+    uint8_t left_i4[4], uint8_t top_i4[4], int mb_type_val, int *prev_qp
 ) {
+    static const int8_t z_left[16] = { -1, 0, -1, 2, 1, 4, 3, 6, -1, 8, -1, 10, 9, 12, 11, 14 };
+    static const int8_t z_top[16]  = { -1, -1, 0, 1, -1, -1, 4, 5, 2, 3, 8, 9, 6, 7, 12, 13 };
     bw_put_ue(bw, (uint32_t)mb_type_val);
+    const uint8_t *modes = m->i4_modes;
     for (int b = 0; b < 16; b++) {
         int bx4 = ((b & 1) | ((b & 4) >> 1));
         int by4 = (((b & 2) >> 1) | ((b & 8) >> 2));
-        int mpm = get_i4_mpm_enc(c->h_meta, c->mb_w, mb_x, mb_y, bx4, by4);
-        int mode = (int)m->i4_modes[b];
+        int mode_a = (z_left[b] >= 0) ? (int)modes[z_left[b]] : (mb_x > 0 ? (int)left_i4[by4] : -1);
+        int mode_b = (z_top[b] >= 0)  ? (int)modes[z_top[b]]  : (mb_y > 0 ? (int)top_i4[bx4]  : -1);
+        int mpm = (mode_a < 0 || mode_b < 0) ? 2 : ((mode_a < mode_b) ? mode_a : mode_b);
+        int mode = (int)modes[b];
         if (mode == mpm) {
             bw_put_bits(bw, 1, 1);
         } else {
-            bw_put_bits(bw, 0, 1);
             int rem = (mode < mpm) ? mode : (mode - 1);
-            bw_put_bits(bw, (uint32_t)rem, 3);
+            bw_put_bits(bw, (uint32_t)rem, 4);
         }
     }
+    left_i4[0] = modes[5];  left_i4[1] = modes[7];  left_i4[2] = modes[13]; left_i4[3] = modes[15];
+    top_i4[0]  = modes[10]; top_i4[1]  = modes[11]; top_i4[2]  = modes[14]; top_i4[3]  = modes[15];
+
     bw_put_ue(bw, (uint32_t)m->chroma_mode);
     int cbp = ((int)m->cbp_chroma << 4) | (int)m->cbp_luma;
     bw_put_ue(bw, (uint32_t)g_cbp_intra_code[cbp]);
@@ -591,7 +642,6 @@ static void write_i4_mb_residual(
 static void write_i16_mb_residual(
     Cu264BitWriter *bw, Cu264EncCtx *c, const Cu264EncMbMeta *m, int mb_x, int mb_y, int mb_type_val, int *prev_qp
 ) {
-    static const int16_t zeros[16] = {0};
     int sy_stride = c->mb_w * 4;
 
     bw_put_ue(bw, (uint32_t)mb_type_val);
@@ -606,7 +656,7 @@ static void write_i16_mb_residual(
         encode_cavlc_block(bw, pblk, 0, 16, nc_dc);
         pblk += 16;
     } else {
-        encode_cavlc_block(bw, zeros, 0, 16, nc_dc);
+        emit_cavlc_zero_block(bw, nc_dc);
     }
 
     if (m->cbp_luma) {
@@ -620,7 +670,7 @@ static void write_i16_mb_residual(
                 tc = encode_cavlc_block(bw, pblk, 1, 15, nc);
                 pblk += 16;
             } else {
-                encode_cavlc_block(bw, zeros, 0, 15, nc);
+                emit_cavlc_zero_block(bw, nc);
             }
             c->nz_y[gy * sy_stride + gx] = (uint8_t)tc;
         }
@@ -656,14 +706,19 @@ static void pack_iframe(Cu264BitWriter *bw, Cu264EncCtx *c, int qp) {
     memset(c->nz_v, 0, (size_t)c->mb_w * c->mb_h * 4);
     memset(c->mvs, 0, (size_t)c->num_mbs * 4u * sizeof(int16_t) * 2);
     memset(c->mb_is_intra, 1, (size_t)c->num_mbs);
+    memset(c->i4_top, 2, (size_t)c->mb_w * 4u);
 
     int prev_qp = qp;
     for (int mb_y = 0; mb_y < c->mb_h; mb_y++) {
+        uint8_t left_i4[4] = {2, 2, 2, 2};
         for (int mb_x = 0; mb_x < c->mb_w; mb_x++) {
             const Cu264EncMbMeta *m = &c->h_meta[mb_y * c->mb_w + mb_x];
+            uint8_t *top_i4 = &c->i4_top[mb_x * 4];
             if (m->is_intra == 2) {
-                write_i4_mb_residual(bw, c, m, mb_x, mb_y, 0, &prev_qp);
+                write_i4_mb_residual(bw, c, m, mb_x, mb_y, left_i4, top_i4, 0, &prev_qp);
             } else {
+                memset(left_i4, 2, 4);
+                memset(top_i4, 2, 4);
                 int enc_mb_type = 1 + (int)m->mb_mode + 4 * (int)m->cbp_chroma + (m->cbp_luma ? 12 : 0);
                 write_i16_mb_residual(bw, c, m, mb_x, mb_y, enc_mb_type, &prev_qp);
             }
@@ -687,22 +742,27 @@ static void pack_pframe(Cu264BitWriter *bw, Cu264EncCtx *c, int qp, int frame_nu
     memset(c->nz_y, 0, (size_t)c->mb_w * c->mb_h * 16);
     memset(c->nz_u, 0, (size_t)c->mb_w * c->mb_h * 4);
     memset(c->nz_v, 0, (size_t)c->mb_w * c->mb_h * 4);
+    memset(c->i4_top, 2, (size_t)c->mb_w * 4u);
 
     int skip_run = 0;
     int skipped_cnt = 0;
     int prev_qp = qp;
 
     for (int mb_y = 0; mb_y < c->mb_h; mb_y++) {
+        uint8_t left_i4[4] = {2, 2, 2, 2};
         for (int mb_x = 0; mb_x < c->mb_w; mb_x++) {
             int mb_idx = mb_y * c->mb_w + mb_x;
             const Cu264EncMbMeta *m = &c->h_meta[mb_idx];
+            uint8_t *top_i4 = &c->i4_top[mb_x * 4];
 
             if (m->is_intra) {
                 bw_put_ue(bw, (uint32_t)skip_run);
                 skip_run = 0;
                 if (m->is_intra == 2) {
-                    write_i4_mb_residual(bw, c, m, mb_x, mb_y, 5, &prev_qp);
+                    write_i4_mb_residual(bw, c, m, mb_x, mb_y, left_i4, top_i4, 5, &prev_qp);
                 } else {
+                    memset(left_i4, 2, 4);
+                    memset(top_i4, 2, 4);
                     // In P-slice, I_16x16 starts at mb_type = 6 (i.e. 5 + I_slice_mb_type)
                     int p_i16_type = 5 + 1 + (int)m->mb_mode + 4 * (int)m->cbp_chroma + (m->cbp_luma ? 12 : 0);
                     write_i16_mb_residual(bw, c, m, mb_x, mb_y, p_i16_type, &prev_qp);
@@ -714,6 +774,8 @@ static void pack_pframe(Cu264BitWriter *bw, Cu264EncCtx *c, int qp, int frame_nu
                 }
                 continue;
             }
+            memset(left_i4, 2, 4);
+            memset(top_i4, 2, 4);
 
             int16_t pmvx, pmvy, skipx, skipy;
             predict_mv_enc(c->mvs, c->mb_is_intra, c->mb_w, c->mb_h, mb_x, mb_y, 0, 0, 16, 16, &pmvx, &pmvy, &skipx, &skipy);
@@ -788,6 +850,36 @@ static void launch_iframe_wavefront_raw(
     CUdeviceptr meta_ptr, CUdeviceptr d_qp, int only_marked_intra
 ) {
     int w = c->width, h = c->height, mb_w = c->mb_w, mb_h = c->mb_h;
+    if (only_marked_intra && c->persist_grid_pintra > 0 && c->d_wave_state) {
+        int k = c->persist_grid_pintra;
+        g_cu264_cu.cuMemsetD32Async(c->d_wave_state, (uint32_t)k, 1, strm);
+        g_cu264_cu.cuMemsetD32Async(c->d_wave_state + 4, 0u, (size_t)mb_h, strm);
+        void *args[14] = {
+            &src_y, &src_uv,
+            &rec_y, &rec_u, &rec_v,
+            &meta_ptr, &c->d_nz_blocks, &c->d_scalar,
+            &w, &h, &mb_w, &mb_h, &d_qp, &c->d_wave_state
+        };
+        g_cu264_cu.cuLaunchKernel(c->fn_pintra_persist, (unsigned)k, 1, 1, 32, 1, 1, 0, strm, args, NULL);
+        return;
+    }
+    if (!only_marked_intra && c->d_wave_state) {
+        int use_i16 = (c->preset == CU264_PRESET_ULTRAFAST && c->persist_grid_iframe_i16 > 0);
+        int k = use_i16 ? c->persist_grid_iframe_i16 : c->persist_grid_iframe;
+        CUfunction fn = use_i16 ? c->fn_iframe_i16_persist : c->fn_iframe_persist;
+        if (k > 0 && fn) {
+            g_cu264_cu.cuMemsetD32Async(c->d_wave_state, (uint32_t)k, 1, strm);
+            g_cu264_cu.cuMemsetD32Async(c->d_wave_state + 4, 0u, (size_t)mb_h, strm);
+            void *args[14] = {
+                &src_y, &src_uv,
+                &rec_y, &rec_u, &rec_v,
+                &meta_ptr, &c->d_nz_blocks, &c->d_scalar,
+                &w, &h, &mb_w, &mb_h, &d_qp, &c->d_wave_state
+            };
+            g_cu264_cu.cuLaunchKernel(fn, (unsigned)k, 1, 1, 32, 1, 1, 0, strm, args, NULL);
+            return;
+        }
+    }
     if (only_marked_intra) {
         int max_diag = mb_w + mb_h - 2;
         for (int diag = 0; diag <= max_diag; diag++) {
@@ -833,6 +925,17 @@ static void launch_enc_deblock_raw(
     g_cu264_cu.cuLaunchKernel(c->fn_aq_resolve, 1, 1, 1, 1024, 1, 1, 0, strm, aq_args, NULL);
 
     int w = c->width, mb_w = c->mb_w, mb_h = c->mb_h;
+    if (c->persist_grid_deblock > 0 && c->d_wave_state) {
+        int k = c->persist_grid_deblock;
+        g_cu264_cu.cuMemsetD32Async(c->d_wave_state, (uint32_t)k, 1, strm);
+        g_cu264_cu.cuMemsetD32Async(c->d_wave_state + 4, 0u, (size_t)mb_h, strm);
+        void *args[9] = {
+            &rec_y, &rec_u, &rec_v,
+            &meta_ptr, &w, &mb_w, &mb_h, &c->d_eff_qp, &c->d_wave_state
+        };
+        g_cu264_cu.cuLaunchKernel(c->fn_deblock_persist, (unsigned)k, 1, 1, 32, 1, 1, 0, strm, args, NULL);
+        return;
+    }
     int max_step = (mb_w - 1) + 2 * (mb_h - 1);
     for (int step = 0; step <= max_step; step++) {
         int y_min = step - (mb_w - 1);
@@ -917,23 +1020,48 @@ static void launch_enc_deblock(Cu264EncCtx *c, int qp) {
     }
 }
 
-static void run_full_iframe_gpu(Cu264EncCtx *c, int qp, CUdeviceptr src_y, CUdeviceptr src_uv) {
-    g_cu264_cu.cuMemsetD32Async(c->d_scalar, 0, 5, c->stream);
-    g_cu264_cu.cuMemsetD32Async(c->d_scalar + 20, c->aq_pivot, 1, c->stream);
-    launch_iframe_wavefront(c, qp, 0, src_y, src_uv);
-    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_scalar, c->d_scalar, sizeof(uint32_t) * 6, c->stream);
-    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->stream);
-    if (c->enable_deblock) launch_enc_deblock(c, qp);
-    g_cu264_cu.cuStreamSynchronize(c->stream);
+static void enc_sync_d2h_meta_and_nz(
+    Cu264EncCtx *c, int qp, int launch_db, int *out_deblock_async
+) {
+    CUstream dst_strm = c->stream;
+    if (out_deblock_async) *out_deblock_async = 0;
+
+    if (c->d2h_stream && c->ev_enc_done && g_cu264_cu.cuStreamWaitEvent && out_deblock_async) {
+        g_cu264_cu.cuEventRecord(c->ev_enc_done, c->stream);
+        if (launch_db) {
+            launch_enc_deblock(c, qp);
+            *out_deblock_async = 1;
+        }
+        g_cu264_cu.cuStreamWaitEvent(c->d2h_stream, c->ev_enc_done, 0);
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_scalar, c->d_scalar, sizeof(uint32_t) * 6, c->d2h_stream);
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->d2h_stream);
+        g_cu264_cu.cuStreamSynchronize(c->d2h_stream);
+        dst_strm = c->d2h_stream;
+    } else {
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_scalar, c->d_scalar, sizeof(uint32_t) * 6, c->stream);
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->stream);
+        if (launch_db) launch_enc_deblock(c, qp);
+        g_cu264_cu.cuStreamSynchronize(c->stream);
+    }
+
     if (c->num_mbs > 0) {
         c->aq_pivot = (c->h_scalar[4] + (uint32_t)(c->num_mbs / 2)) / (uint32_t)c->num_mbs;
     }
     uint32_t nz_cnt = c->h_scalar[0];
     if (nz_cnt > (uint32_t)(c->num_mbs * 27)) nz_cnt = (uint32_t)(c->num_mbs * 27);
     if (nz_cnt > 0) {
-        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_nz_blocks, c->d_nz_blocks, (size_t)nz_cnt * 16 * sizeof(int16_t), c->stream);
-        g_cu264_cu.cuStreamSynchronize(c->stream);
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_nz_blocks, c->d_nz_blocks, (size_t)nz_cnt * 16 * sizeof(int16_t), dst_strm);
+        g_cu264_cu.cuStreamSynchronize(dst_strm);
     }
+}
+
+static void run_full_iframe_gpu(
+    Cu264EncCtx *c, int qp, CUdeviceptr src_y, CUdeviceptr src_uv, int *out_deblock_async
+) {
+    g_cu264_cu.cuMemsetD32Async(c->d_scalar, 0, 5, c->stream);
+    g_cu264_cu.cuMemsetD32Async(c->d_scalar + 20, c->aq_pivot, 1, c->stream);
+    launch_iframe_wavefront(c, qp, 0, src_y, src_uv);
+    enc_sync_d2h_meta_and_nz(c, qp, c->enable_deblock, out_deblock_async);
 }
 
 static void swap_refs(Cu264EncCtx *c) {
@@ -1039,6 +1167,20 @@ static int enc_compute_me_flags(const Cu264EncCtx *c) {
     return flags;
 }
 
+static int compute_persistent_grid(CUdevice dev, CUfunction fn, int mb_h) {
+    if (mb_h <= 0 || !fn || !g_cu264_cu.cuDeviceGetAttribute ||
+        !g_cu264_cu.cuOccupancyMaxActiveBlocksPerMultiprocessor) {
+        return 0;
+    }
+    int sm_count = 0, occ_sm = 0;
+    if (g_cu264_cu.cuDeviceGetAttribute(&sm_count, 16, dev) != 0 || sm_count <= 0) return 0;
+    if (g_cu264_cu.cuOccupancyMaxActiveBlocksPerMultiprocessor(&occ_sm, fn, 32, 0) != 0 || occ_sm <= 0) return 0;
+    int total_cap = sm_count * occ_sm;
+    int safe_cap = (total_cap > 4) ? (total_cap - 2) : total_cap;
+    int k = (mb_h < safe_cap) ? mb_h : safe_cap;
+    return (k >= 1) ? k : 1;
+}
+
 void *cu264_enc_create(const Cu264EncConfig *cfg) {
     if (!cfg || cfg->width <= 0 || cfg->height <= 0) return NULL;
     if (cfg->profile != CU264_PROFILE_BASELINE) return NULL;
@@ -1080,11 +1222,19 @@ void *cu264_enc_create(const Cu264EncConfig *cfg) {
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_me, c->cu_mod, "k_pframe_me") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_pframe, c->cu_mod, "k_pframe_encode_mb") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_iframe, c->cu_mod, "k_iframe_diag") != 0) goto fail;
+    if (g_cu264_cu.cuModuleGetFunction(&c->fn_iframe_persist, c->cu_mod, "k_iframe_persistent") != 0) goto fail;
+    if (g_cu264_cu.cuModuleGetFunction(&c->fn_iframe_i16_persist, c->cu_mod, "k_iframe_i16_persistent") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_pintra, c->cu_mod, "k_p_intra_diag") != 0) goto fail;
+    if (g_cu264_cu.cuModuleGetFunction(&c->fn_pintra_persist, c->cu_mod, "k_p_intra_persistent") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_aq_resolve, c->cu_mod, "k_aq_resolve") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_deblock, c->cu_mod, "k_deblock_enc_diag") != 0) goto fail;
+    if (g_cu264_cu.cuModuleGetFunction(&c->fn_deblock_persist, c->cu_mod, "k_deblock_enc_persistent") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_stage_yuv, c->cu_mod, "k_enc_stage_yuv") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_stage_rgb, c->cu_mod, "k_enc_stage_rgb32") != 0) goto fail;
+    c->persist_grid_iframe = compute_persistent_grid(c->cu_dev, c->fn_iframe_persist, c->mb_h);
+    c->persist_grid_iframe_i16 = compute_persistent_grid(c->cu_dev, c->fn_iframe_i16_persist, c->mb_h);
+    c->persist_grid_pintra = compute_persistent_grid(c->cu_dev, c->fn_pintra_persist, c->mb_h);
+    c->persist_grid_deblock = compute_persistent_grid(c->cu_dev, c->fn_deblock_persist, c->mb_h);
     if (g_cu264_cu.cuStreamCreate(&c->stream, 0) != 0) goto fail;
     if (g_cu264_cu.cuStreamCreate(&c->d2h_stream, CU264_STREAM_NON_BLOCKING) != 0) c->d2h_stream = NULL;
     if (g_cu264_cu.has_events) {
@@ -1111,6 +1261,7 @@ void *cu264_enc_create(const Cu264EncConfig *cfg) {
     if (g_cu264_cu.cuMemAlloc_v2(&c->d_eff_qp, (size_t)c->num_mbs) != 0) goto fail;
     if (g_cu264_cu.cuMemAlloc_v2(&c->d_nz_blocks, nz_sz) != 0) goto fail;
     if (g_cu264_cu.cuMemAlloc_v2(&c->d_scalar, 32) != 0) goto fail;
+    if (g_cu264_cu.cuMemAlloc_v2(&c->d_wave_state, (size_t)(1 + c->mb_h) * sizeof(uint32_t)) != 0) goto fail;
 
     if (g_cu264_cu.cuMemAllocHost_v2((void **)&c->h_src_y, y_sz) != 0) goto fail;
     if (g_cu264_cu.cuMemAllocHost_v2((void **)&c->h_src_uv, uv_sz) != 0) goto fail;
@@ -1124,7 +1275,8 @@ void *cu264_enc_create(const Cu264EncConfig *cfg) {
     c->nz_v = (uint8_t *)calloc((size_t)c->num_mbs * 4u, 1);
     c->mvs = (int16_t (*)[2])calloc((size_t)c->num_mbs * 4u, sizeof(int16_t) * 2);
     c->mb_is_intra = (uint8_t *)calloc((size_t)c->num_mbs, 1);
-    if (!c->out_buf || !c->nz_y || !c->nz_u || !c->nz_v || !c->mvs || !c->mb_is_intra) goto fail;
+    c->i4_top = (uint8_t *)malloc((size_t)c->mb_w * 4u);
+    if (!c->out_buf || !c->nz_y || !c->nz_u || !c->nz_v || !c->mvs || !c->mb_is_intra || !c->i4_top) goto fail;
 
     init_enc_graphs(c);
     return c;
@@ -1208,7 +1360,7 @@ static int enc_submit_gpu_frame(
 
     if (is_idr) {
         int i_qp = select_idr_qp(c, qp);
-        run_full_iframe_gpu(c, i_qp, src_y, src_uv);
+        run_full_iframe_gpu(c, i_qp, src_y, src_uv, &deblock_async);
         qp = i_qp;
         intra_mbs = c->num_mbs;
     } else {
@@ -1245,7 +1397,7 @@ static int enc_submit_gpu_frame(
         if (avg_mb_sad > 3600u && c->frames_since_idr >= (c->fps / 4)) {
             is_idr = 1;
             int i_qp = select_idr_qp(c, qp);
-            run_full_iframe_gpu(c, i_qp, src_y, src_uv);
+            run_full_iframe_gpu(c, i_qp, src_y, src_uv, &deblock_async);
             qp = i_qp;
             intra_mbs = c->num_mbs;
         } else {
@@ -1263,20 +1415,7 @@ static int enc_submit_gpu_frame(
             } else if (c->d2h_stream && c->ev_enc_done) {
                 if (intra_mbs > 0) {
                     launch_iframe_wavefront(c, qp, 1, src_y, src_uv);
-                    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_scalar, c->d_scalar, sizeof(uint32_t) * 6, c->stream);
-                    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->stream);
-                    g_cu264_cu.cuEventRecord(c->ev_enc_done, c->stream);
-                    if (c->enable_deblock) { launch_enc_deblock(c, qp); deblock_async = 1; }
-                    g_cu264_cu.cuEventSynchronize(c->ev_enc_done);
-                    if (c->num_mbs > 0) {
-                        c->aq_pivot = (c->h_scalar[4] + (uint32_t)(c->num_mbs / 2)) / (uint32_t)c->num_mbs;
-                    }
-                    uint32_t nz_cnt = c->h_scalar[0];
-                    if (nz_cnt > (uint32_t)(c->num_mbs * 27)) nz_cnt = (uint32_t)(c->num_mbs * 27);
-                    if (nz_cnt > 0) {
-                        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_nz_blocks, c->d_nz_blocks, (size_t)nz_cnt * 16 * sizeof(int16_t), c->d2h_stream);
-                        g_cu264_cu.cuStreamSynchronize(c->d2h_stream);
-                    }
+                    enc_sync_d2h_meta_and_nz(c, qp, c->enable_deblock, &deblock_async);
                 } else {
                     if (c->num_mbs > 0) {
                         c->aq_pivot = (c->h_scalar[4] + (uint32_t)(c->num_mbs / 2)) / (uint32_t)c->num_mbs;
@@ -1570,6 +1709,7 @@ void cu264_enc_destroy(void *enc) {
     free(c->nz_v);
     free(c->mvs);
     free(c->mb_is_intra);
+    free(c->i4_top);
     if (g_cu264_cu.ready) {
         destroy_enc_graphs(c);
         if (c->h_src_y) g_cu264_cu.cuMemFreeHost(c->h_src_y);
@@ -1589,6 +1729,7 @@ void cu264_enc_destroy(void *enc) {
         if (c->d_eff_qp) g_cu264_cu.cuMemFree_v2(c->d_eff_qp);
         if (c->d_nz_blocks) g_cu264_cu.cuMemFree_v2(c->d_nz_blocks);
         if (c->d_scalar) g_cu264_cu.cuMemFree_v2(c->d_scalar);
+        if (c->d_wave_state) g_cu264_cu.cuMemFree_v2(c->d_wave_state);
         if (c->ev_ext_in && g_cu264_cu.has_events) g_cu264_cu.cuEventDestroy_v2(c->ev_ext_in);
         if (c->ev_enc_done && g_cu264_cu.has_events) g_cu264_cu.cuEventDestroy_v2(c->ev_enc_done);
         if (c->d2h_stream) g_cu264_cu.cuStreamDestroy_v2(c->d2h_stream);

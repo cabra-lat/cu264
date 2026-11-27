@@ -168,6 +168,11 @@ int cu264_load_cuda(void) {
     }
     g_cu264_cu.has_primary_ctx = (g_cu264_cu.cuDevicePrimaryCtxRetain && g_cu264_cu.cuDevicePrimaryCtxRelease_v2) ? 1 : 0;
 
+    g_cu264_cu.cuDeviceGetAttribute = (pfn_cuDeviceGetAttribute)cu264_cuda_sym(so, "cuDeviceGetAttribute");
+    g_cu264_cu.cuOccupancyMaxActiveBlocksPerMultiprocessor =
+        (pfn_cuOccupancyMaxActiveBlocksPerMultiprocessor)cu264_cuda_sym(
+            so, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
+
     if (g_cu264_cu.cuInit(0) != 0) {
         cu264_cuda_close(so);
         memset(&g_cu264_cu, 0, sizeof(g_cu264_cu));
@@ -260,9 +265,13 @@ int cu264_probe_device(int device_id, char *device_name, int max_len) {
         "k_pframe_me",
         "k_pframe_encode_mb",
         "k_iframe_diag",
+        "k_iframe_persistent",
+        "k_iframe_i16_persistent",
         "k_p_intra_diag",
+        "k_p_intra_persistent",
         "k_aq_resolve",
         "k_deblock_enc_diag",
+        "k_deblock_enc_persistent",
         "k_enc_stage_yuv",
         "k_enc_stage_rgb32",
         "k_dec_inter_mb",

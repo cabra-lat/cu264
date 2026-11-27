@@ -57,6 +57,22 @@ __constant__ int c_zig[16] = {
     0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15
 };
 
+__constant__ uint8_t c_inv_zig[16] = {
+    0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14, 15
+};
+
+__constant__ uint32_t c_i4_pred_lut[9][16] = {
+    {0x04005,0x04006,0x04007,0x04008,0x04005,0x04006,0x04007,0x04008,0x04005,0x04006,0x04007,0x04008,0x04005,0x04006,0x04007,0x04008},
+    {0x04003,0x04003,0x04003,0x04003,0x04002,0x04002,0x04002,0x04002,0x04001,0x04001,0x04001,0x04001,0x04000,0x04000,0x04000,0x04000},
+    {0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d,0x0400d},
+    {0x71765,0x71876,0x71987,0x71a98,0x71876,0x71987,0x71a98,0x71ba9,0x71987,0x71a98,0x71ba9,0x71cba,0x71a98,0x71ba9,0x71cba,0x590cb},
+    {0x71543,0x71654,0x71765,0x71876,0x71432,0x71543,0x71654,0x71765,0x71321,0x71432,0x71543,0x71654,0x71210,0x71321,0x71432,0x71543},
+    {0x52054,0x52065,0x52076,0x52087,0x71543,0x71654,0x71765,0x71876,0x71432,0x52054,0x52065,0x52076,0x71321,0x71543,0x71654,0x71765},
+    {0x52034,0x71543,0x71654,0x71765,0x52023,0x71234,0x52034,0x71543,0x52012,0x71123,0x52023,0x71234,0x52001,0x71012,0x52012,0x71123},
+    {0x52065,0x52076,0x52087,0x52098,0x71765,0x71876,0x71987,0x71a98,0x52076,0x52087,0x52098,0x520a9,0x71876,0x71987,0x71a98,0x71ba9},
+    {0x52023,0x71123,0x52012,0x71012,0x52012,0x71012,0x52001,0x59001,0x52001,0x59001,0x04000,0x04000,0x04000,0x04000,0x04000,0x04000}
+};
+
 __constant__ int c_MF[6][3] = {
     {13107, 5243, 8066},
     {11916, 4660, 7490},
@@ -334,6 +350,55 @@ __device__ void forward_dct4x4(int x[16]) {
         x[8 + c]  = s0 - s1;
         x[12 + c] = d0 - 2 * d1;
     }
+}
+
+__device__ __forceinline__ int fdct4x4_shfl(int tid, int val) {
+    int c = tid & 3;
+    int rev = __shfl_xor_sync(0xFFFFFFFFu, val, 3);
+    int p = val + rev;
+    int q = (c < 2) ? (val - rev) : (rev - val);
+    int p2 = __shfl_xor_sync(0xFFFFFFFFu, p, 1);
+    int q2 = __shfl_xor_sync(0xFFFFFFFFu, q, 1);
+    int row = (c == 0) ? (p + p2)
+            : (c == 1) ? (2 * q2 + q)
+            : (c == 2) ? (p2 - p)
+                       : (q - 2 * q2);
+    int r = tid >> 2;
+    rev = __shfl_xor_sync(0xFFFFFFFFu, row, 12);
+    p = row + rev;
+    q = (r < 2) ? (row - rev) : (rev - row);
+    p2 = __shfl_xor_sync(0xFFFFFFFFu, p, 4);
+    q2 = __shfl_xor_sync(0xFFFFFFFFu, q, 4);
+    return (r == 0) ? (p + p2)
+         : (r == 1) ? (2 * q2 + q)
+         : (r == 2) ? (p2 - p)
+                    : (q - 2 * q2);
+}
+
+__device__ __forceinline__ int idct4x4_shfl(int tid, int val) {
+    int c = tid & 3;
+    int p2 = __shfl_xor_sync(0xFFFFFFFFu, val, 2);
+    int e = (c == 0) ? (val + p2)
+          : (c == 2) ? (p2 - val)
+          : (c == 1) ? ((val >> 1) - p2)
+                     : (p2 + (val >> 1));
+    int em = __shfl_xor_sync(0xFFFFFFFFu, e, 3);
+    int row = (c == 0) ? (e + em)
+            : (c == 1) ? (em + e)
+            : (c == 2) ? (e - em)
+                       : (em - e);
+    int r = tid >> 2;
+    p2 = __shfl_xor_sync(0xFFFFFFFFu, row, 8);
+    e = (r == 0) ? (row + p2)
+      : (r == 2) ? (p2 - row)
+      : (r == 1) ? ((row >> 1) - p2)
+                 : (p2 + (row >> 1));
+    em = __shfl_xor_sync(0xFFFFFFFFu, e, 12);
+    int res = (r == 0) ? (e + em)
+            : (r == 1) ? (em + e)
+            : (r == 2) ? (e - em)
+                       : (em - e);
+    return (res + 32) >> 6;
 }
 
 template <typename PredT>
@@ -2050,76 +2115,12 @@ __device__ __forceinline__ int enc_raster_to_z(int bx4, int by4) {
     return ((by4 & 2) << 2) | ((bx4 & 2) << 1) | ((by4 & 1) << 1) | (bx4 & 1);
 }
 
-__device__ __forceinline__ void pred_intra4x4_from_borders(
-    const uint8_t T[8], const uint8_t L[4], uint8_t TL, int have_t, int have_l,
-    int mode, int pred_out[16]
-) {
-    uint8_t d0 = L[3], d1 = L[2], d2 = L[1], d3 = L[0], d4 = TL, d5 = T[0], d6 = T[1], d7 = T[2], d8 = T[3];
-    #define D4_AT(i) ((i)==0?d0:(i)==1?d1:(i)==2?d2:(i)==3?d3:(i)==4?d4:(i)==5?d5:(i)==6?d6:(i)==7?d7:d8)
-    #pragma unroll
-    for (int y = 0; y < 4; y++) {
-        #pragma unroll
-        for (int x = 0; x < 4; x++) {
-            int val = 128;
-            if (mode == 0) {
-                val = T[x];
-            } else if (mode == 1) {
-                val = L[y];
-            } else if (mode == 2) {
-                if (have_t && have_l) val = (T[0]+T[1]+T[2]+T[3]+L[0]+L[1]+L[2]+L[3]+4) >> 3;
-                else if (have_t) val = (T[0]+T[1]+T[2]+T[3]+2) >> 2;
-                else if (have_l) val = (L[0]+L[1]+L[2]+L[3]+2) >> 2;
-                else val = 128;
-            } else if (mode == 3) {
-                if (x == 3 && y == 3) val = (T[6] + 3 * T[7] + 2) >> 2;
-                else {
-                    int s = x + y;
-                    val = (T[s] + 2 * T[s + 1] + T[s + 2] + 2) >> 2;
-                }
-            } else if (mode == 4) {
-                int idx = 4 + x - y;
-                val = (D4_AT(idx - 1) + 2 * D4_AT(idx) + D4_AT(idx + 1) + 2) >> 2;
-            } else if (mode == 5) {
-                int zVR = 2 * x - y;
-                if (zVR >= 0 && (zVR & 1) == 0) {
-                    int k = 4 + (zVR >> 1);
-                    val = (D4_AT(k) + D4_AT(k + 1) + 1) >> 1;
-                } else if (zVR > 0) {
-                    int k = 5 + (zVR >> 1);
-                    val = (D4_AT(k - 1) + 2 * D4_AT(k) + D4_AT(k + 1) + 2) >> 2;
-                } else {
-                    val = (D4_AT(4 + zVR) + 2 * D4_AT(4 + zVR + 1) + D4_AT(4 + zVR + 2) + 2) >> 2;
-                }
-            } else if (mode == 6) {
-                int zHD = 2 * y - x;
-                if (zHD >= 0 && (zHD & 1) == 0) {
-                    int k = 4 - (zHD >> 1);
-                    val = (D4_AT(k) + D4_AT(k - 1) + 1) >> 1;
-                } else if (zHD > 0) {
-                    int k = 3 - (zHD >> 1);
-                    val = (D4_AT(k + 1) + 2 * D4_AT(k) + D4_AT(k - 1) + 2) >> 2;
-                } else {
-                    val = (D4_AT(3 - zHD - 1) + 2 * D4_AT(3 - zHD) + D4_AT(3 - zHD + 1) + 2) >> 2;
-                }
-            } else if (mode == 7) {
-                int k = x + (y >> 1);
-                if ((y & 1) == 0) val = (T[k] + T[k + 1] + 1) >> 1;
-                else val = (T[k] + 2 * T[k + 1] + T[k + 2] + 2) >> 2;
-            } else if (mode == 8) {
-                int zHU = x + 2 * y;
-                if (zHU > 5) val = L[3];
-                else if (zHU == 5) val = (L[2] + 3 * L[3] + 2) >> 2;
-                else if ((zHU & 1) == 0) val = (L[zHU >> 1] + L[(zHU >> 1) + 1] + 1) >> 1;
-                else val = (L[zHU >> 1] + 2 * L[(zHU >> 1) + 1] + L[(zHU >> 1) + 2] + 2) >> 2;
-            }
-            pred_out[y * 4 + x] = val;
-        }
-    }
-    #undef D4_AT
+__device__ __forceinline__ uint8_t ld_vol_u8(const uint8_t *p, int use_vol) {
+    return use_vol ? *((const volatile uint8_t *)p) : *p;
 }
 
-template<int ALLOW_I4>
-__device__ __forceinline__ void intra_mb_core(
+template<int ALLOW_I4, int VOLATILE_NEIGH>
+__device__ __forceinline__ void intra_mb_step(
     const uint8_t * __restrict__ src_y,
     const uint8_t * __restrict__ src_uv,
     uint8_t * __restrict__ recon_y,
@@ -2128,27 +2129,11 @@ __device__ __forceinline__ void intra_mb_core(
     Cu264EncMbMeta * __restrict__ meta,
     int16_t * __restrict__ nz_blocks,
     uint32_t * __restrict__ nz_count,
-    int w, int h, int mb_w, int mb_h, int wave_idx, const uint32_t * __restrict__ d_qp
+    int w, int h, int mb_w, int mb_h, int mb_x, int mb_y, const uint32_t * __restrict__ d_qp
 ) {
     (void)h;
-    int k_idx = blockIdx.x;
-    int mb_x, mb_y;
-    if (ALLOW_I4) {
-        int y_min = wave_idx - (mb_w - 1);
-        int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
-        mb_y = min_my + k_idx;
-        mb_x = wave_idx - 2 * mb_y;
-    } else {
-        mb_x = wave_idx - k_idx;
-        mb_y = k_idx;
-        if (wave_idx >= mb_w) {
-            mb_x = (mb_w - 1) - k_idx;
-            mb_y = wave_idx - mb_x;
-        }
-    }
-    if (mb_x < 0 || mb_x >= mb_w || mb_y < 0 || mb_y >= mb_h) return;
+    (void)mb_h;
     int mb_idx = mb_y * mb_w + mb_x;
-    if (!ALLOW_I4 && !meta[mb_idx].is_intra) return;
 
     static const uint8_t zig16[16] = {
         0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15
@@ -2163,35 +2148,35 @@ __device__ __forceinline__ void intra_mb_core(
     __shared__ uint8_t s_top_y[16], s_left_y[16];
     __shared__ uint8_t s_top_u[8], s_left_u[8], s_top_v[8], s_left_v[8];
     __shared__ uint8_t s_src_y[16 * 16];
-    __shared__ uint8_t s_i4_buf[ALLOW_I4 ? 288 : 1]; // [0..255] rec_y, [256..271] modes, [272..275] tr_y, [276..283] p_t, [284..287] p_l
+    __shared__ uint8_t s_i4_buf[ALLOW_I4 ? 292 : 1]; // [0..255] rec_y, [256..271] modes, [272..275] tr_y, [276..289] D[14]
     __shared__ int s_y_dc[16];
     __shared__ int s_c_dc[8];
     __shared__ int s_dc_y, s_pl_y[3], s_best_i16, s_p_mpm;
     __shared__ int s_u_dc[4], s_v_dc[4], s_pl_u[3], s_pl_v[3];
     __shared__ uint8_t s_ymode, s_cmode;
-    __shared__ uint8_t s_tl_y, s_tl_u, s_tl_v, s_p_tl;
+    __shared__ uint8_t s_tl_y, s_tl_u, s_tl_v;
     __shared__ int16_t s_zz[27][16];
     __shared__ uint32_t s_nz_mask, s_coeff_off, s_i4_mask;
 
     if (tid < 16) {
-        s_top_y[tid]  = (mb_y > 0) ? recon_y[(mb_y * 16 - 1) * w + (mb_x * 16 + tid)] : 128;
-        s_left_y[tid] = (mb_x > 0) ? recon_y[(mb_y * 16 + tid) * w + (mb_x * 16 - 1)] : 128;
+        s_top_y[tid]  = (mb_y > 0) ? ld_vol_u8(&recon_y[(mb_y * 16 - 1) * w + (mb_x * 16 + tid)], VOLATILE_NEIGH) : 128;
+        s_left_y[tid] = (mb_x > 0) ? ld_vol_u8(&recon_y[(mb_y * 16 + tid) * w + (mb_x * 16 - 1)], VOLATILE_NEIGH) : 128;
     }
     if (ALLOW_I4 && tid < 4) {
         s_i4_buf[272 + tid] = (mb_y > 0 && mb_x + 1 < mb_w)
-            ? recon_y[(mb_y * 16 - 1) * w + (mb_x * 16 + 16 + tid)] : 128;
+            ? ld_vol_u8(&recon_y[(mb_y * 16 - 1) * w + (mb_x * 16 + 16 + tid)], VOLATILE_NEIGH) : 128;
     }
     if (tid < 8) {
-        s_top_u[tid]  = (mb_y > 0) ? recon_u[(mb_y * 8 - 1) * cw + (mb_x * 8 + tid)] : 128;
-        s_left_u[tid] = (mb_x > 0) ? recon_u[(mb_y * 8 + tid) * cw + (mb_x * 8 - 1)] : 128;
-        s_top_v[tid]  = (mb_y > 0) ? recon_v[(mb_y * 8 - 1) * cw + (mb_x * 8 + tid)] : 128;
-        s_left_v[tid] = (mb_x > 0) ? recon_v[(mb_y * 8 + tid) * cw + (mb_x * 8 - 1)] : 128;
+        s_top_u[tid]  = (mb_y > 0) ? ld_vol_u8(&recon_u[(mb_y * 8 - 1) * cw + (mb_x * 8 + tid)], VOLATILE_NEIGH) : 128;
+        s_left_u[tid] = (mb_x > 0) ? ld_vol_u8(&recon_u[(mb_y * 8 + tid) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
+        s_top_v[tid]  = (mb_y > 0) ? ld_vol_u8(&recon_v[(mb_y * 8 - 1) * cw + (mb_x * 8 + tid)], VOLATILE_NEIGH) : 128;
+        s_left_v[tid] = (mb_x > 0) ? ld_vol_u8(&recon_v[(mb_y * 8 + tid) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
     }
     if (tid == 0) {
         int tl = (mb_x > 0 && mb_y > 0);
-        s_tl_y = tl ? recon_y[(mb_y * 16 - 1) * w + (mb_x * 16 - 1)] : 128;
-        s_tl_u = tl ? recon_u[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)] : 128;
-        s_tl_v = tl ? recon_v[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)] : 128;
+        s_tl_y = tl ? ld_vol_u8(&recon_y[(mb_y * 16 - 1) * w + (mb_x * 16 - 1)], VOLATILE_NEIGH) : 128;
+        s_tl_u = tl ? ld_vol_u8(&recon_u[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
+        s_tl_v = tl ? ld_vol_u8(&recon_v[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
         s_i4_mask = 0;
     }
     __syncthreads();
@@ -2390,14 +2375,13 @@ __device__ __forceinline__ void intra_mb_core(
         uint8_t *s_rec_y = &s_i4_buf[0];
         uint8_t *s_i4_modes = &s_i4_buf[256];
         const uint8_t *s_tr_y = &s_i4_buf[272];
-        uint8_t *s_p_t = &s_i4_buf[276];
-        uint8_t *s_p_l = &s_i4_buf[284];
+        uint8_t *s_D = &s_i4_buf[276]; // [0..3]=L[3..0], [4]=TL, [5..12]=T[0..7], [13]=DC
         int lam = (int)(0.6f * exp2f((float)(qp - 12) / 6.0f) + 0.5f);
         if (lam < 1) lam = 1;
         int best_i16 = s_best_i16;
         int i4_cost_accum = lam * 12;
 
-        if (best_i16 > i4_cost_accum) {
+        if (best_i16 > lam * 28) {
             int b = 0;
             for (; b < 16; b++) {
                 int bx4 = ((b & 1) | ((b & 4) >> 1));
@@ -2419,37 +2403,46 @@ __device__ __forceinline__ void intra_mb_core(
                 else if (bx4 > 0 && by4 == 0) have_tl = (mb_y > 0);
                 else have_tl = (mb_x > 0 && mb_y > 0);
 
-                if (tid == 0) {
-                    if (have_t) {
-                        for (int i = 0; i < 4; i++) s_p_t[i] = (by4 > 0) ? s_rec_y[(by - 1) * 16 + bx + i] : s_top_y[bx + i];
-                        if (have_tr) {
-                            for (int i = 0; i < 4; i++) {
-                                s_p_t[4 + i] = (by4 > 0) ? s_rec_y[(by - 1) * 16 + bx + 4 + i]
-                                             : ((bx4 < 3) ? s_top_y[bx + 4 + i] : s_tr_y[i]);
-                            }
-                        } else {
-                            s_p_t[4] = s_p_t[5] = s_p_t[6] = s_p_t[7] = s_p_t[3];
-                        }
-                    } else {
-                        for (int i = 0; i < 8; i++) s_p_t[i] = 128;
+                if (tid < 4) {
+                    s_D[5 + tid] = have_t
+                        ? ((by4 > 0) ? s_rec_y[(by - 1) * 16 + bx + tid] : s_top_y[bx + tid]) : 128;
+                    s_D[3 - tid] = have_l
+                        ? ((bx4 > 0) ? s_rec_y[(by + tid) * 16 + (bx - 1)] : s_left_y[by + tid]) : 128;
+                    if (have_t && have_tr) {
+                        s_D[9 + tid] = (by4 > 0) ? s_rec_y[(by - 1) * 16 + bx + 4 + tid]
+                                                 : ((bx4 < 3) ? s_top_y[bx + 4 + tid] : s_tr_y[tid]);
                     }
-                    if (have_l) {
-                        for (int i = 0; i < 4; i++) s_p_l[i] = (bx4 > 0) ? s_rec_y[(by + i) * 16 + (bx - 1)] : s_left_y[by + i];
-                    } else {
-                        for (int i = 0; i < 4; i++) s_p_l[i] = 128;
+                }
+                __syncwarp();
+                if (tid == 0) {
+                    if (!have_t || !have_tr) {
+                        uint8_t fill_tr = have_t ? s_D[8] : 128;
+                        s_D[9] = s_D[10] = s_D[11] = s_D[12] = fill_tr;
                     }
                     if (have_tl) {
-                        s_p_tl = (bx4 > 0 && by4 > 0) ? s_rec_y[(by - 1) * 16 + (bx - 1)]
+                        s_D[4] = (bx4 > 0 && by4 > 0) ? s_rec_y[(by - 1) * 16 + (bx - 1)]
                                : ((bx4 == 0 && by4 > 0) ? s_left_y[by - 1]
                                : ((bx4 > 0 && by4 == 0) ? s_top_y[bx - 1] : s_tl_y));
                     } else {
-                        s_p_tl = 128;
+                        s_D[4] = 128;
                     }
+                    int st = (int)s_D[5] + s_D[6] + s_D[7] + s_D[8];
+                    int sl = (int)s_D[0] + s_D[1] + s_D[2] + s_D[3];
+                    s_D[13] = (uint8_t)((have_t && have_l) ? ((st + sl + 4) >> 3)
+                                      : (have_t ? ((st + 2) >> 2)
+                                      : (have_l ? ((sl + 2) >> 2) : 128)));
+
                     int mode_a = -1, mode_b = -1;
                     if (bx4 > 0) mode_a = (int)s_i4_modes[enc_raster_to_z(bx4 - 1, by4)];
-                    else if (mb_x > 0) mode_a = (meta[mb_idx - 1].is_intra == 2) ? (int)meta[mb_idx - 1].i4_modes[enc_raster_to_z(3, by4)] : 2;
+                    else if (mb_x > 0) {
+                        uint8_t is_ia = ld_vol_u8(&meta[mb_idx - 1].is_intra, VOLATILE_NEIGH);
+                        mode_a = (is_ia == 2) ? (int)ld_vol_u8(&meta[mb_idx - 1].i4_modes[enc_raster_to_z(3, by4)], VOLATILE_NEIGH) : 2;
+                    }
                     if (by4 > 0) mode_b = (int)s_i4_modes[enc_raster_to_z(bx4, by4 - 1)];
-                    else if (mb_y > 0) mode_b = (meta[mb_idx - mb_w].is_intra == 2) ? (int)meta[mb_idx - mb_w].i4_modes[enc_raster_to_z(bx4, 3)] : 2;
+                    else if (mb_y > 0) {
+                        uint8_t is_ib = ld_vol_u8(&meta[mb_idx - mb_w].is_intra, VOLATILE_NEIGH);
+                        mode_b = (is_ib == 2) ? (int)ld_vol_u8(&meta[mb_idx - mb_w].i4_modes[enc_raster_to_z(bx4, 3)], VOLATILE_NEIGH) : 2;
+                    }
                     s_p_mpm = (mode_a < 0 || mode_b < 0) ? 2 : (mode_a < mode_b ? mode_a : mode_b);
                 }
                 __syncwarp();
@@ -2464,10 +2457,15 @@ __device__ __forceinline__ void intra_mb_core(
                 }
                 int packed = 0x7fffffff;
                 if (avail) {
-                    pred_intra4x4_from_borders(s_p_t, s_p_l, s_p_tl, have_t, have_l, tid, pred);
                     #pragma unroll
-                    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++)
-                        res[r * 4 + c] = (int)s_src_y[(by + r) * 16 + (bx + c)] - pred[r * 4 + c];
+                    for (int p = 0; p < 16; p++) {
+                        uint32_t pk = c_i4_pred_lut[tid][p];
+                        int pv = ((int)((pk >> 12) & 7u) * (int)s_D[pk & 15u]
+                                + (int)((pk >> 15) & 3u) * (int)s_D[(pk >> 4) & 15u]
+                                + (int)((pk >> 17) & 1u) * (int)s_D[(pk >> 8) & 15u]
+                                + (int)((pk >> 18) & 1u) * 2) >> 2;
+                        res[p] = (int)s_src_y[(by + (p >> 2)) * 16 + (bx + (p & 3))] - pv;
+                    }
                     int cost_m = satd4x4(res) + ((tid == mpm) ? lam : (4 * lam));
                     packed = (cost_m << 4) | tid;
                 }
@@ -2481,33 +2479,38 @@ __device__ __forceinline__ void intra_mb_core(
                 i4_cost_accum += bcost;
                 if (i4_cost_accum >= best_i16) break;
 
-                if (tid == bm) {
-                    forward_dct4x4(res);
+                int pr = tid >> 2, pc = tid & 3;
+                int my_pred = 0, my_res = 0;
+                if (tid < 16) {
+                    uint32_t pk = c_i4_pred_lut[bm][tid];
+                    my_pred = ((int)((pk >> 12) & 7u) * (int)s_D[pk & 15u]
+                             + (int)((pk >> 15) & 3u) * (int)s_D[(pk >> 4) & 15u]
+                             + (int)((pk >> 17) & 1u) * (int)s_D[(pk >> 8) & 15u]
+                             + (int)((pk >> 18) & 1u) * 2) >> 2;
+                    my_res = (int)s_src_y[(by + pr) * 16 + (bx + pc)] - my_pred;
+                }
+                int dct_c = fdct4x4_shfl(tid, my_res);
+                int qlvl = 0, dq_c = 0;
+                if (tid < 16) {
+                    int pc_i = ((pr & 1) == 0 && (pc & 1) == 0) ? 0 : (((pr & 1) && (pc & 1)) ? 1 : 2);
                     int qbits = 15 + qp_div;
                     int f = (1 << qbits) / 3;
-                    int nz4 = 0;
-                    #pragma unroll
-                    for (int k = 0; k < 16; k++) {
-                        int rc = zig16[k];
-                        int pc_i = pos_class(rc);
-                        int val = res[rc];
-                        int sgn = val < 0 ? -1 : 1;
-                        int aval = val < 0 ? -val : val;
-                        int lvl = (aval * c_MF[qp_mod][pc_i] + f) >> qbits;
-                        if (lvl > 2047) lvl = 2047;
-                        int qlvl = sgn * lvl;
-                        s_zz[b][k] = (int16_t)qlvl;
-                        if (qlvl != 0) nz4 = 1;
-                        dq[rc] = (qlvl * c_V[qp_mod][pc_i]) << qp_div;
-                    }
-                    if (nz4) {
-                        s_i4_mask |= (1u << b);
-                        inverse_dct4x4_add_clip(dq, pred, &s_rec_y[by * 16 + bx], 16);
-                    } else {
-                        #pragma unroll
-                        for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++)
-                            s_rec_y[(by + r) * 16 + (bx + c)] = (uint8_t)pred[r * 4 + c];
-                    }
+                    int sgn = dct_c < 0 ? -1 : 1;
+                    int aval = dct_c < 0 ? -dct_c : dct_c;
+                    int lvl = (aval * c_MF[qp_mod][pc_i] + f) >> qbits;
+                    if (lvl > 2047) lvl = 2047;
+                    qlvl = sgn * lvl;
+                    s_zz[b][c_inv_zig[tid]] = (int16_t)qlvl;
+                    dq_c = (qlvl * c_V[qp_mod][pc_i]) << qp_div;
+                }
+                int nz4 = (__ballot_sync(0xFFFFFFFFu, (tid < 16) && (qlvl != 0)) != 0);
+                if (nz4) {
+                    int diff_c = idct4x4_shfl(tid, dq_c);
+                    if (tid < 16) my_pred = clampi(my_pred + diff_c, 0, 255);
+                }
+                if (tid < 16) s_rec_y[(by + pr) * 16 + (bx + pc)] = (uint8_t)my_pred;
+                if (tid == 0) {
+                    if (nz4) s_i4_mask |= (1u << b);
                     s_i4_modes[b] = (uint8_t)bm;
                 }
                 __syncwarp();
@@ -2762,6 +2765,88 @@ __device__ __forceinline__ void intra_mb_core(
     }
 }
 
+template<int ALLOW_I4>
+__device__ __forceinline__ void intra_mb_diag_launch(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, int wave_idx, const uint32_t * __restrict__ d_qp
+) {
+    int k_idx = blockIdx.x;
+    int mb_x, mb_y;
+    if (ALLOW_I4) {
+        int y_min = wave_idx - (mb_w - 1);
+        int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
+        mb_y = min_my + k_idx;
+        mb_x = wave_idx - 2 * mb_y;
+    } else {
+        mb_x = wave_idx - k_idx;
+        mb_y = k_idx;
+        if (wave_idx >= mb_w) {
+            mb_x = (mb_w - 1) - k_idx;
+            mb_y = wave_idx - mb_x;
+        }
+    }
+    if (mb_x < 0 || mb_x >= mb_w || mb_y < 0 || mb_y >= mb_h) return;
+    if (!ALLOW_I4 && !meta[mb_y * mb_w + mb_x].is_intra) return;
+    intra_mb_step<ALLOW_I4, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, mb_x, mb_y, d_qp);
+}
+
+template<int ALLOW_I4, int CHECK_MARKED>
+__device__ __forceinline__ void intra_mb_persistent_loop(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
+    uint32_t *wave_state
+) {
+    __shared__ int s_row;
+    int tid = (int)threadIdx.x;
+    uint32_t *row_next = &wave_state[0];
+    uint32_t *row_prog = &wave_state[1];
+
+    int mb_y = (int)blockIdx.x;
+    while (mb_y < mb_h) {
+        for (int mb_x = 0; mb_x < mb_w; mb_x++) {
+            int mb_idx = mb_y * mb_w + mb_x;
+            if (CHECK_MARKED && !meta[mb_idx].is_intra) {
+                __syncthreads();
+                if (tid == 0) atomicExch(&row_prog[mb_y], (uint32_t)(mb_x + 1));
+                continue;
+            }
+            if (mb_y > 0) {
+                if (tid == 0) {
+                    int need = (ALLOW_I4 && (mb_x + 1 < mb_w)) ? (mb_x + 2) : (mb_x + 1);
+                    while ((int)atomicAdd(&row_prog[mb_y - 1], 0u) < need) {}
+                }
+                __syncthreads();
+            }
+            intra_mb_step<ALLOW_I4, 1>(
+                src_y, src_uv, recon_y, recon_u, recon_v,
+                meta, nz_blocks, nz_count, w, h, mb_w, mb_h, mb_x, mb_y, d_qp
+            );
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                atomicExch(&row_prog[mb_y], (uint32_t)(mb_x + 1));
+            }
+        }
+        if (tid == 0) s_row = (int)atomicAdd(row_next, 1u);
+        __syncthreads();
+        mb_y = s_row;
+    }
+}
+
 extern "C" __global__ void k_iframe_diag(
     const uint8_t * __restrict__ src_y,
     const uint8_t * __restrict__ src_uv,
@@ -2773,7 +2858,7 @@ extern "C" __global__ void k_iframe_diag(
     uint32_t * __restrict__ nz_count,
     int w, int h, int mb_w, int mb_h, int step, const uint32_t * __restrict__ d_qp
 ) {
-    intra_mb_core<1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, step, d_qp);
+    intra_mb_diag_launch<1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, step, d_qp);
 }
 
 extern "C" __global__ void k_p_intra_diag(
@@ -2787,7 +2872,52 @@ extern "C" __global__ void k_p_intra_diag(
     uint32_t * __restrict__ nz_count,
     int w, int h, int mb_w, int mb_h, int diag, const uint32_t * __restrict__ d_qp
 ) {
-    intra_mb_core<0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, diag, d_qp);
+    intra_mb_diag_launch<0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, diag, d_qp);
+}
+
+extern "C" __global__ void k_iframe_persistent(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
+    uint32_t * __restrict__ wave_state
+) {
+    intra_mb_persistent_loop<1, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
+}
+
+extern "C" __global__ void k_iframe_i16_persistent(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
+    uint32_t * __restrict__ wave_state
+) {
+    intra_mb_persistent_loop<0, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
+}
+
+extern "C" __global__ void k_p_intra_persistent(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
+    uint32_t * __restrict__ wave_state
+) {
+    intra_mb_persistent_loop<0, 1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
 }
 
 /* ── Shared ITU-T H.264 Section 8.7 In-Loop Deblocking Core ── */
@@ -2795,9 +2925,10 @@ __device__ __forceinline__ int raster_to_z(int bx4, int by4) {
     return ((by4 & 2) << 2) | ((bx4 & 2) << 1) | ((by4 & 1) << 1) | (bx4 & 1);
 }
 
-__device__ void filter_luma_sample_edge(
-    uint8_t *p3p, uint8_t *p2p, uint8_t *p1p, uint8_t *p0p,
-    uint8_t *q0p, uint8_t *q1p, uint8_t *q2p, uint8_t *q3p,
+template<typename BytePtr>
+__device__ __forceinline__ void filter_luma_sample_edge_t(
+    BytePtr p3p, BytePtr p2p, BytePtr p1p, BytePtr p0p,
+    BytePtr q0p, BytePtr q1p, BytePtr q2p, BytePtr q3p,
     int bS, int alpha, int beta, int tc0
 ) {
     int p0 = *p0p, q0 = *q0p, p1 = *p1p, q1 = *q1p;
@@ -2839,8 +2970,17 @@ __device__ void filter_luma_sample_edge(
     }
 }
 
-__device__ void filter_chroma_sample_edge(
-    uint8_t *p1p, uint8_t *p0p, uint8_t *q0p, uint8_t *q1p,
+__device__ void filter_luma_sample_edge(
+    uint8_t *p3p, uint8_t *p2p, uint8_t *p1p, uint8_t *p0p,
+    uint8_t *q0p, uint8_t *q1p, uint8_t *q2p, uint8_t *q3p,
+    int bS, int alpha, int beta, int tc0
+) {
+    filter_luma_sample_edge_t<uint8_t *>(p3p, p2p, p1p, p0p, q0p, q1p, q2p, q3p, bS, alpha, beta, tc0);
+}
+
+template<typename BytePtr>
+__device__ __forceinline__ void filter_chroma_sample_edge_t(
+    BytePtr p1p, BytePtr p0p, BytePtr q0p, BytePtr q1p,
     int bS, int alpha, int beta, int tc0
 ) {
     int p0 = *p0p, q0 = *q0p, p1 = *p1p, q1 = *q1p;
@@ -2854,6 +2994,13 @@ __device__ void filter_chroma_sample_edge(
         *p0p = (uint8_t)clampi(p0 + delta, 0, 255);
         *q0p = (uint8_t)clampi(q0 - delta, 0, 255);
     }
+}
+
+__device__ void filter_chroma_sample_edge(
+    uint8_t *p1p, uint8_t *p0p, uint8_t *q0p, uint8_t *q1p,
+    int bS, int alpha, int beta, int tc0
+) {
+    filter_chroma_sample_edge_t<uint8_t *>(p1p, p0p, q0p, q1p, bS, alpha, beta, tc0);
 }
 
 /* Skewed wavefront step = mb_x + 2 * mb_y guarantees left, top, AND top-right MBs are complete!
@@ -2925,20 +3072,14 @@ __device__ __forceinline__ int enc_mv_diff(
     return iabs(pmx - qmx) >= 4 || iabs(pmy - qmy) >= 4;
 }
 
-extern "C" __global__ void k_deblock_enc_diag(
-    uint8_t * __restrict__ rec_y,
-    uint8_t * __restrict__ rec_u,
-    uint8_t * __restrict__ rec_v,
+template<typename RecPtr>
+__device__ __forceinline__ void deblock_enc_mb_step(
+    RecPtr rec_y,
+    RecPtr rec_u,
+    RecPtr rec_v,
     const Cu264EncMbMeta * __restrict__ meta,
-    int w, int mb_w, int mb_h, int step, const uint8_t * __restrict__ eff_qp
+    int w, int mb_w, int mb_x, int mb_y, const uint8_t * __restrict__ eff_qp
 ) {
-    int idx = (int)blockIdx.x;
-    int y_min = step - (mb_w - 1);
-    int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
-    int mb_y = min_my + idx;
-    int mb_x = step - 2 * mb_y;
-    if (mb_y < 0 || mb_y >= mb_h || mb_x < 0 || mb_x >= mb_w) return;
-
     int qp_q = (int)eff_qp[mb_y * mb_w + mb_x];
     int idxA, alpha, beta, qpc, calpha, cbeta, do_luma, do_chroma;
     enc_edge_qp_params(qp_q, qp_q, &idxA, &alpha, &beta, &qpc, &calpha, &cbeta);
@@ -2979,8 +3120,8 @@ extern "C" __global__ void k_deblock_enc_diag(
                     int tc0 = (bS <= 3) ? (int)c_tc0[idxA][bS - 1] : 0;
                     int gx = mb_x * 16 + ex4 * 4;
                     int gy = mb_y * 16 + tid;
-                    uint8_t *row = &rec_y[gy * w + gx];
-                    filter_luma_sample_edge(
+                    RecPtr row = &rec_y[gy * w + gx];
+                    filter_luma_sample_edge_t<RecPtr>(
                         &row[-4], &row[-3], &row[-2], &row[-1],
                         &row[0], &row[1], &row[2], &row[3],
                         bS, alpha, beta, tc0
@@ -2990,8 +3131,8 @@ extern "C" __global__ void k_deblock_enc_diag(
                 int ctc0 = (bS <= 3) ? (int)c_tc0[qpc][bS - 1] : 0;
                 int cx = mb_x * 8 + ex4 * 2;
                 int cy = mb_y * 8 + (tid & 7);
-                uint8_t *rc = is_v ? &rec_v[cy * cw + cx] : &rec_u[cy * cw + cx];
-                filter_chroma_sample_edge(&rc[-2], &rc[-1], &rc[0], &rc[1], bS, calpha, cbeta, ctc0);
+                RecPtr rc = is_v ? &rec_v[cy * cw + cx] : &rec_u[cy * cw + cx];
+                filter_chroma_sample_edge_t<RecPtr>(&rc[-2], &rc[-1], &rc[0], &rc[1], bS, calpha, cbeta, ctc0);
             }
         }
     }
@@ -3023,7 +3164,7 @@ extern "C" __global__ void k_deblock_enc_diag(
                     int tc0 = (bS <= 3) ? (int)c_tc0[idxA][bS - 1] : 0;
                     int col = mb_x * 16 + tid;
                     int gy = mb_y * 16 + ey4 * 4;
-                    filter_luma_sample_edge(
+                    filter_luma_sample_edge_t<RecPtr>(
                         &rec_y[(gy - 4) * w + col], &rec_y[(gy - 3) * w + col],
                         &rec_y[(gy - 2) * w + col], &rec_y[(gy - 1) * w + col],
                         &rec_y[(gy + 0) * w + col], &rec_y[(gy + 1) * w + col],
@@ -3035,14 +3176,71 @@ extern "C" __global__ void k_deblock_enc_diag(
                 int ctc0 = (bS <= 3) ? (int)c_tc0[qpc][bS - 1] : 0;
                 int col = mb_x * 8 + (tid & 7);
                 int cy = mb_y * 8 + ey4 * 2;
-                uint8_t *plane = is_v ? rec_v : rec_u;
-                filter_chroma_sample_edge(
+                RecPtr plane = is_v ? rec_v : rec_u;
+                filter_chroma_sample_edge_t<RecPtr>(
                     &plane[(cy - 2) * cw + col], &plane[(cy - 1) * cw + col],
                     &plane[(cy + 0) * cw + col], &plane[(cy + 1) * cw + col],
                     bS, calpha, cbeta, ctc0
                 );
             }
         }
+    }
+}
+
+extern "C" __global__ void k_deblock_enc_diag(
+    uint8_t * __restrict__ rec_y,
+    uint8_t * __restrict__ rec_u,
+    uint8_t * __restrict__ rec_v,
+    const Cu264EncMbMeta * __restrict__ meta,
+    int w, int mb_w, int mb_h, int step, const uint8_t * __restrict__ eff_qp
+) {
+    int idx = (int)blockIdx.x;
+    int y_min = step - (mb_w - 1);
+    int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
+    int mb_y = min_my + idx;
+    int mb_x = step - 2 * mb_y;
+    if (mb_y < 0 || mb_y >= mb_h || mb_x < 0 || mb_x >= mb_w) return;
+    deblock_enc_mb_step<uint8_t *>(rec_y, rec_u, rec_v, meta, w, mb_w, mb_x, mb_y, eff_qp);
+}
+
+extern "C" __global__ void k_deblock_enc_persistent(
+    uint8_t * __restrict__ rec_y,
+    uint8_t * __restrict__ rec_u,
+    uint8_t * __restrict__ rec_v,
+    const Cu264EncMbMeta * __restrict__ meta,
+    int w, int mb_w, int mb_h, const uint8_t * __restrict__ eff_qp,
+    uint32_t * __restrict__ wave_state
+) {
+    __shared__ int s_row;
+    int tid = (int)threadIdx.x;
+    uint32_t *row_next = &wave_state[0];
+    uint32_t *row_prog = &wave_state[1];
+
+    int mb_y = (int)blockIdx.x;
+    while (mb_y < mb_h) {
+        for (int mb_x = 0; mb_x < mb_w; mb_x++) {
+            if (mb_y > 0) {
+                if (tid == 0) {
+                    int need = (mb_x + 1 < mb_w) ? (mb_x + 2) : mb_w;
+                    while ((int)atomicAdd(&row_prog[mb_y - 1], 0u) < need) {}
+                }
+                __syncthreads();
+            }
+            deblock_enc_mb_step<volatile uint8_t *>(
+                (volatile uint8_t *)rec_y,
+                (volatile uint8_t *)rec_u,
+                (volatile uint8_t *)rec_v,
+                meta, w, mb_w, mb_x, mb_y, eff_qp
+            );
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                atomicExch(&row_prog[mb_y], (uint32_t)(mb_x + 1));
+            }
+        }
+        if (tid == 0) s_row = (int)atomicAdd(row_next, 1u);
+        __syncthreads();
+        mb_y = s_row;
     }
 }
 

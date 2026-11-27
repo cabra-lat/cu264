@@ -45,6 +45,22 @@ Measured with full 6-tap Wiener quarter-pel ME, `P_16x8`/`P_8x16`, `I_4x4`, Vari
 | `medium` *(default)* | + Full 8-pt quarter-pel refinement | **68.1 FPS** (`14.68 ms`) | **30.3 FPS** (`33.05 ms`) | 131.6 FPS | 72.2 FPS |
 | `slow` *(alias `slower`/`veryslow`)* | + Relaxed sub-MB split & intra RDO thresholds | **66.7 FPS** (`14.99 ms`) | **29.4 FPS** (`34.07 ms`) | 129.6 FPS | 70.6 FPS |
 
+### Livestreaming Frametime Pacing & CBR Stability (`tools/bench_livestream.py`, 60 FPS, `gop=2s`)
+
+Measured on `ffmpeg` `testsrc2` (300 frames @ 60 fps, 2-second keyframe interval) via [`tools/bench_livestream.py`](tools/bench_livestream.py) (`16.67 ms` 60 FPS frame budget):
+
+| Stream Profile | Encoder Avg (FPS) | `p50` / `p95` / `p99` | Periodic IDR (`avg` / `max`) | Misses (`>16.7ms` / `>33.3ms`) | 1s CBR Window (`avg`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **720p60** `ultrafast` (`4500k`) | **`4.65 ms` (215.2 FPS)** | `4.65 / 4.98 / 5.13 ms` | `5.90 / 6.10 ms` *(max `7.02`)* | **`0/299`** / **`0/299`** | `[4173..4733]` (`4530k`) |
+| **720p60** `superfast` (`4500k`) | **`5.48 ms` (182.3 FPS)** | `5.32 / 6.86 / 7.46 ms` | `14.14 / 15.77 ms` | **`0/299`** / **`0/299`** | `[4344..4726]` (`4508k`) |
+| **720p60** `veryfast` (`4500k`) | **`7.50 ms` (133.4 FPS)** | `7.28 / 8.84 / 10.19 ms` | `17.14 / 18.40 ms` | `2/299` / **`0/299`** | `[4361..4710]` (`4554k`) |
+| **720p60** `medium` (`4500k`) | **`10.18 ms` (98.3 FPS)** | `10.00 / 11.46 / 12.68 ms` | `13.90 / 15.63 ms` | **`0/299`** / **`0/299`** | `[4352..4650]` (`4510k`) |
+| **1080p60** `ultrafast` (`6000k`) | **`9.67 ms` (103.4 FPS)** | `9.63 / 10.15 / 10.67 ms` | `9.99 / 10.02 ms` *(max `16.02`)* | **`0/299`** / **`0/299`** | `[5557..6309]` (`6009k`) |
+| **1080p60** `superfast` (`6000k`) | **`10.81 ms` (92.5 FPS)** | `10.71 / 12.43 / 13.44 ms` | `23.21 / 25.40 ms` | `2/299` / **`0/299`** | `[5680..6303]` (`6021k`) |
+| **1080p60** `veryfast` (`6000k`) | **`13.59 ms` (73.6 FPS)** | `13.57 / 15.71 / 16.59 ms` | `22.72 / 25.41 ms` | `3/299` / **`0/299`** | `[5780..6252]` (`6015k`) |
+
+In GPU-to-GPU `--zero-copy` mode (`./cu264 bench -w 1920 -h 1080 -n 240 --fps 60 --bitrate 6000 --preset ultrafast --zero-copy --pacing`), `1080p60` encodes at `9.25 ms/frame` (**`108.1 FPS`**, `p50=9.13ms`, `p95=10.38ms`, `max=14.44ms`, `Periodic IDR avg=7.77ms`, **`0/239` misses**).
+
 ---
 
 ## `cu264` vs CPU `libx264` (`-profile:v baseline -tune zerolatency`)
@@ -114,33 +130,33 @@ Measured end-to-end on **Intel Core i5-7200U (4 logical CPUs @ 2.50 GHz) + GeFor
 
 ---
 
-## Architecture & Parallelism (12 CUDA Kernels)
+## Architecture & Parallelism (16 CUDA Kernels)
 
 ```
   Host NV12/YUV420p ──► [Pinned Staging] ─┐
   GPU CUdeviceptr   ──► [Direct 0-Copy or k_enc_stage_yuv / k_enc_stage_rgb32 (NV12/I420/BGRA/RGBA)]
                                           ▼
-                               CUDA Compute (sm_50 PTX via CUDA Graph, Primary Context)
-                               ├── k_pframe_me        (Coarse+Fine, Qpel SATD, P_16x8/8x16, Temporal PMV, P-Intra)
-                               ├── k_pframe_encode_mb (Shared Qpel MC, 4x4 DCT/Quant/IDCT, AQ, JVT-B118)
-                               ├── k_iframe_diag      (Skewed wavefront I_16x16 V/H/DC/Plane + 9 I_4x4 modes)
-                               ├── k_p_intra_diag     (I_16x16 V/H/DC/Plane Intra fallback inside P-frames)
-                               ├── k_aq_resolve       (Effective MB QP propagation for deblocking)
-                               └── k_deblock_enc_diag (Skewed wavefront 32T/MB ITU-T Sec. 8.7 filter)
+                               CUDA Compute (sm_50 PTX via Persistent Wavefronts + CUDA Graph, Primary Context)
+                               ├── k_pframe_me             (Coarse+Fine, Qpel SATD, P_16x8/8x16, Temporal PMV, P-Intra)
+                               ├── k_pframe_encode_mb      (Shared Qpel MC, 4x4 DCT/Quant/IDCT, AQ, JVT-B118)
+                               ├── k_iframe_persistent     (Row-stealing persistent I_16x16 + SIMT-parallel 9-mode I_4x4)
+                               ├── k_iframe_i16_persistent (Low-latency persistent I_16x16 IDR for ultrafast)
+                               ├── k_p_intra_persistent    (Persistent I_16x16 Intra fallback inside P-frames)
+                               ├── k_aq_resolve            (Effective MB QP propagation for deblocking)
+                               └── k_deblock_enc_persistent (Persistent 32T/MB ITU-T Sec. 8.7 filter; *_diag fallbacks kept)
                                       │
                                       ▼
-                              CPU CAVLC Annex-B Pack ──► .h264 (Annex A level_idc 1.0..5.2)
+                              CPU 64-bit SWAR + CAVLC Annex-B Pack ──► .h264 (overlapped with GPU deblocking)
 
   .h264 AU  ──► CPU RBSP + Slice + CAVLC Parser ──► CUDA Compute (sm_50 PTX via Per-DPB CUDA Graphs)
                                                       ├── k_dec_inter_mb     (Multi-ref DPB, up to 4x4 sub-MBs, Qpel MC)
                                                       ├── k_dec_intra_diag   (Skewed wavefront I_16x16 + 9 I_4x4 modes + I_PCM)
                                                       ├── k_deblock_dec_diag (Skewed wavefront 32T/MB ITU-T Sec. 8.7 filter)
-                                                      ├── k_pack_nv12        (Host output: planar YUV420p -> cropped tight NV12)
-                                                      └── k_enc_stage_yuv    (Device output: GPU cropped tight NV12, 0 D2H copy)
+                                                      └── k_pack_nv12        (Host output: planar YUV420p -> cropped tight NV12)
 ```
 
-### Skewed Wavefront (`step = mb_x + 2 * mb_y`) + CUDA Graphs
-Both intra `I_4x4` (top-right neighbor prediction) and ITU-T Sec. 8.7 in-loop deblocking carry spatial dependencies that collide under naive `mb_x + mb_y` diagonals (`MB(33,1)` vs `MB(34,0)`). Scheduling macroblocks along `step = mb_x + 2 * mb_y` guarantees left (`step - 1`), top (`step - 2`), top-left (`step - 3`), and top-right (`step - 1`) blocks are already completed. Capturing each wavefront schedule into cached `CUgraphExec` objects collapses sequential kernel launches into a single `cuGraphLaunch`.
+### Persistent Row-Wavefront Kernels + Asymmetric Overlap
+Both intra `I_4x4` (top-right neighbor prediction) and ITU-T Sec. 8.7 in-loop deblocking carry skewed dependencies along `step = mb_x + 2 * mb_y`. For the encoder, `k_iframe_persistent`, `k_iframe_i16_persistent`, `k_p_intra_persistent`, and `k_deblock_enc_persistent` replace 168–254 diagonal grid launches with a **single occupancy-sized persistent kernel launch** (`row_prog` / `row_next` atomic fence + volatile cross-SM neighbor reads), while `cuStreamWaitEvent(d2h_stream, ev_enc_done)` lets PCIe coefficient downloads and CPU CAVLC packing execute concurrently with GPU in-loop deblocking. Decoder passes retain per-DPB cached `CUgraphExec` diagonal launches.
 
 ---
 
@@ -181,17 +197,20 @@ ffmpeg -i input.mp4 -pix_fmt yuv420p -f yuv4mpegpipe - | \
 # Decode to Y4M or raw NV12 / YUV420p via files or pipes
 ./cu264 decode -i out.h264 -o - --y4m --fps 60 > decoded.y4m
 
-# Run encode + decode benchmark (e.g. 1280x720 medium, or GPU-to-GPU 1080p zero-copy)
-./cu264 bench -w 1280 -h 720 -n 120 --preset medium
-./cu264 bench -w 1920 -h 1080 -n 90 --preset superfast
-./cu264 bench -w 1920 -h 1080 -n 90 --preset superfast --zero-copy
-./cu264 bench -w 1920 -h 1080 -n 90 --preset ultrafast --zero-copy
-
 # Encode raw NV12 or YUV420p/I420 with explicit x264-style preset & profile
 ./cu264 encode -i in.yuv -o out.h264 -w 1920 -h 1080 --fps 60 --pix-fmt yuv420p --preset ultrafast --profile baseline
 
+# Run encode + decode benchmark (e.g. 1280x720 medium, livestream --pacing, or 1080p zero-copy)
+./cu264 bench -w 1280 -h 720 -n 120 --preset medium
+./cu264 bench -w 1280 -h 720 -n 240 --fps 60 --bitrate 4500 --preset superfast --pacing
+./cu264 bench -w 1920 -h 1080 -n 90 --preset superfast
+./cu264 bench -w 1920 -h 1080 -n 240 --fps 60 --bitrate 6000 --preset ultrafast --zero-copy --pacing
+
 # Run full bit-exact conformance suite (requires python3 + numpy + ffmpeg/libx264)
 make test
+
+# Benchmark livestreaming frametime pacing & 1-second CBR stability (720p60 / 1080p60)
+make bench-livestream
 
 # Benchmark throughput, CPU%, bitrate & PSNR against libx264 presets
 python3 tools/bench_vs_x264.py --frames 120
@@ -301,7 +320,7 @@ cu264_enc_encode_device(enc, &dev_in, 0, &nal, &stats);
 cu264_enc_destroy(enc);
 ```
 
-See [`include/cu264.h`](include/cu264.h) and [`docs/c-api-and-zero-copy.md`](docs/c-api-and-zero-copy.md) for host (`cu264_dec_decode_au`) and zero-copy GPU (`cu264_dec_decode_au_device` -> `Cu264DecDevFrame`) APIs, and [`CONTRIBUTING.md`](CONTRIBUTING.md) if you want to help with persistent wavefront kernels, B-frames, or CABAC/Main Profile.
+See [`include/cu264.h`](include/cu264.h) and [`docs/c-api-and-zero-copy.md`](docs/c-api-and-zero-copy.md) for host (`cu264_dec_decode_au`) and zero-copy GPU (`cu264_dec_decode_au_device` -> `Cu264DecDevFrame`) APIs, and [`CONTRIBUTING.md`](CONTRIBUTING.md) if you want to help with persistent decoder wavefronts, B-frames, or CABAC/Main Profile.
 
 ## License
 

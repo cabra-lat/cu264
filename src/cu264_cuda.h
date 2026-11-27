@@ -131,6 +131,8 @@ typedef CUresult (CU264_CUDAAPI *pfn_cuStreamWaitEvent)(CUstream, CUevent, unsig
 typedef CUresult (CU264_CUDAAPI *pfn_cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
 typedef CUresult (CU264_CUDAAPI *pfn_cuDevicePrimaryCtxRelease)(CUdevice);
 typedef CUresult (CU264_CUDAAPI *pfn_cuDevicePrimaryCtxSetFlags)(CUdevice, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDeviceGetAttribute)(int *, int, CUdevice);
+typedef CUresult (CU264_CUDAAPI *pfn_cuOccupancyMaxActiveBlocksPerMultiprocessor)(int *, CUfunction, int, size_t);
 
 typedef struct {
     void *so;
@@ -175,6 +177,8 @@ typedef struct {
     pfn_cuDevicePrimaryCtxRetain cuDevicePrimaryCtxRetain;
     pfn_cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease_v2;
     pfn_cuDevicePrimaryCtxSetFlags cuDevicePrimaryCtxSetFlags_v2;
+    pfn_cuDeviceGetAttribute cuDeviceGetAttribute;
+    pfn_cuOccupancyMaxActiveBlocksPerMultiprocessor cuOccupancyMaxActiveBlocksPerMultiprocessor;
 } Cu264CudaApi;
 
 extern Cu264CudaApi g_cu264_cu;

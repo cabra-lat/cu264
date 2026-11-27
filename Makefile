@@ -143,8 +143,11 @@ ptx:
 test: all
 	$(PYTHON) tests/test_cu264.py
 
+bench-livestream: all
+	$(PYTHON) tools/bench_livestream.py
+
 clean:
 	rm -f $(SRCS:.c=.o) $(SRCS:.c=.dll.o) libcu264.so libcu264.so.$(SOVERSION) \
 		libcu264.so.$(VERSION) libcu264.a cu264 cu264.dll libcu264.dll.a cu264.exe
 
-.PHONY: all install uninstall ptx test clean
+.PHONY: all install uninstall ptx test bench-livestream clean

@@ -100,9 +100,13 @@ cu264 decode -i out.h264 -o out.nv12 --nv12
 - `--profile`: `baseline` *(H.264 Constrained Baseline, default)*
 - Expert overrides: `--no-deblock`, `--no-halfpel`, `--no-p-intra`
 
-### Built-in Benchmarks (`host` and `--zero-copy` GPU-to-GPU)
+### Built-in Benchmarks (`host`, `--zero-copy`, and livestream `--pacing`)
 ```bash
 cu264 bench -w 1280 -h 720 -n 120 --preset medium
+cu264 bench -w 1280 -h 720 -n 240 --fps 60 --bitrate 4500 --preset superfast --pacing
 cu264 bench -w 1920 -h 1080 -n 90 --preset superfast --zero-copy
-cu264 bench -w 1920 -h 1080 -n 90 --preset ultrafast --zero-copy
+cu264 bench -w 1920 -h 1080 -n 240 --fps 60 --bitrate 6000 --preset ultrafast --zero-copy --pacing
+
+# Full multi-preset 720p60 / 1080p60 livestream frametime & CBR 1s-window stability benchmark
+python3 tools/bench_livestream.py --frames 300 --presets ultrafast,superfast,veryfast,medium
 ```
