@@ -80,6 +80,8 @@ jobs:
           cp -P libcu264.so* include/cu264.h bindings/python/cu264/_lib/
           python3 -m pip wheel --no-deps --no-build-isolation ./bindings/python -w /tmp/wheels
           wheel tags --platform-tag manylinux_2_28_x86_64 --remove /tmp/wheels/*.whl 2>/dev/null || true
+          python3 -m pip install --break-system-packages --no-deps --force-reinstall /tmp/wheels/*.whl
+          (cd /tmp && python3 -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Linux wheel loaded OK:', cu264.__file__)")
 
           make -C plugins/gstreamer
           GST_PLUGIN_PATH=plugins/gstreamer gst-inspect-1.0 cu264enc >/dev/null
@@ -121,30 +123,31 @@ jobs:
       - name: Configure & Build (MSVC + CMake)
         shell: cmd
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release --parallel
-          ctest --test-dir build -C Release --output-on-failure
+          cmake -B build -DCMAKE_BUILD_TYPE=Release || exit /b 1
+          cmake --build build --config Release --parallel || exit /b 1
+          ctest --test-dir build -C Release --output-on-failure || exit /b 1
 
       - name: Verify MSVC C11 linkage & Python wheel packaging on Windows
         shell: cmd
         run: |
-          cmake --install build --config Release --prefix stage
+          cmake --install build --config Release --prefix stage || exit /b 1
           if not exist stage\bin\cu264.exe exit /b 1
           if not exist stage\bin\cu264.dll exit /b 1
           if not exist stage\lib\cu264.lib exit /b 1
           if not exist stage\lib\cu264_static.lib exit /b 1
-          stage\bin\cu264.exe --help
+          stage\bin\cu264.exe --help || exit /b 1
           echo #include ^<cu264.h^> > link_test.c
           echo int main(void) { Cu264EncConfig c; cu264_enc_config_default(^&c, 1280, 720, 60, 4500); return c.width == 1280 ? 0 : 1; } >> link_test.c
-          cl /nologo /std:c11 /W4 /WX link_test.c /Istage\include stage\lib\cu264_static.lib /link /OUT:link_static.exe
-          link_static.exe
-          cl /nologo /std:c11 /W4 /WX /DCU264_DLL link_test.c /Istage\include stage\lib\cu264.lib /link /OUT:link_dll.exe
-          copy /Y stage\bin\cu264.dll .
-          link_dll.exe
-          python -m pip install --upgrade numpy setuptools wheel
+          cl /nologo /std:c11 /W4 /WX link_test.c /Istage\include stage\lib\cu264_static.lib /link /OUT:link_static.exe || exit /b 1
+          link_static.exe || exit /b 1
+          cl /nologo /std:c11 /W4 /WX /DCU264_DLL link_test.c /Istage\include stage\lib\cu264.lib /link /OUT:link_dll.exe || exit /b 1
+          copy /Y stage\bin\cu264.dll . || exit /b 1
+          link_dll.exe || exit /b 1
+          python -m pip install --upgrade numpy setuptools wheel || exit /b 1
           if not exist bindings\python\cu264\_lib mkdir bindings\python\cu264\_lib
-          copy /Y stage\bin\cu264.dll bindings\python\cu264\_lib\
-          copy /Y include\cu264.h bindings\python\cu264\_lib\
-          python -m pip wheel --no-deps --no-build-isolation .\bindings\python -w dist_wheels
-          python -m pip install --force-reinstall dist_wheels\*.whl
-          python -c "import cu264; assert cu264.device_count() >= 0; print('Windows wheel loaded OK')"
+          copy /Y stage\bin\cu264.dll bindings\python\cu264\_lib\ || exit /b 1
+          copy /Y include\cu264.h bindings\python\cu264\_lib\ || exit /b 1
+          python -m pip wheel --no-deps --no-build-isolation .\bindings\python -w dist_wheels || exit /b 1
+          python -c "import glob, subprocess, sys; whls = sorted(glob.glob('dist_wheels/*.whl')); assert whls; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', '--force-reinstall'] + whls)" || exit /b 1
+          pushd stage && python -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Windows wheel loaded OK:', cu264.__file__)" && popd || exit /b 1
+          python tests\test_python_bindings.py --cpu-only || exit /b 1

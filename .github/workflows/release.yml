@@ -118,7 +118,13 @@ jobs:
           Copy-Item stage\bin\cu264.dll "bindings\python\cu264\_lib\"
           Copy-Item include\cu264.h "bindings\python\cu264\_lib\"
           python -m pip wheel --no-deps --no-build-isolation .\bindings\python -w dist-wheels
-          wheel tags --platform-tag win_amd64 --remove dist-wheels\*.whl
+          $whls = @(Get-ChildItem dist-wheels\*.whl | ForEach-Object FullName)
+          wheel tags --platform-tag win_amd64 --remove @whls
+          $tagged = @(Get-ChildItem dist-wheels\*.whl | ForEach-Object FullName)
+          python -m pip install --no-deps --force-reinstall @tagged
+          Push-Location stage
+          python -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Windows release wheel OK:', cu264.__file__)"
+          Pop-Location
           Copy-Item dist-wheels\*.whl dist-release\
 
       - uses: actions/upload-artifact@v4
