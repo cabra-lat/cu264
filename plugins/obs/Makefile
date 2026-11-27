@@ -10,7 +10,7 @@ else ifneq (,$(findstring mingw,$(CC)))
   LDFLAGS_OBS =
 else
   EXT = obs-cu264.so
-  LDFLAGS_OBS = -Wl,-rpath,'$$ORIGIN/../..'
+  LDFLAGS_OBS = -Wl,-rpath,'$$ORIGIN/..:$$ORIGIN/../..'
 endif
 
 all: $(EXT)

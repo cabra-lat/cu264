@@ -60,6 +60,11 @@ jobs:
           cp plugins/ffmpeg/cu264_avcodec_bridge.h plugins/ffmpeg/cu264_avcodec_bridge.c "$STAGE/include/"
           cp LICENSE README.md "$STAGE/"
           cp docs/*.md "$STAGE/docs/"
+          "$STAGE/bin/cu264" --help >/dev/null
+          readelf -d "$STAGE/lib/gstreamer-1.0/libgstcu264.so" | grep -q 'ORIGIN/..'
+          ! ldd "$STAGE/lib/gstreamer-1.0/libgstcu264.so" | grep -q "not found"
+          ! ldd "$STAGE/lib/obs-plugins/64bit/obs-cu264.so" | grep -q "not found"
+          python3 -c "import ctypes; ctypes.CDLL('$PWD/$STAGE/lib/gstreamer-1.0/libgstcu264.so')"
           mkdir -p dist-release
           tar -czf "dist-release/${STAGE}.tar.gz" "$STAGE"
 

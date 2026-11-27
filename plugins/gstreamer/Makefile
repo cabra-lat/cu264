@@ -14,7 +14,7 @@ else ifneq (,$(findstring mingw,$(CC)))
   LIB_FLAGS = -L$(CU264_ROOT) -lcu264
 else
   EXT = libgstcu264.so
-  LIB_FLAGS = -L$(CU264_ROOT) -lcu264 -Wl,-rpath,'$$ORIGIN/../..'
+  LIB_FLAGS = -L$(CU264_ROOT) -lcu264 -Wl,-rpath,'$$ORIGIN/..:$$ORIGIN/../..'
 endif
 
 all: $(EXT)
