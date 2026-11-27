@@ -33,6 +33,8 @@ class Cu264EncConfig(ctypes.Structure):
         ("enable_deblock", ctypes.c_int),
         ("enable_halfpel", ctypes.c_int),
         ("enable_p_intra", ctypes.c_int),
+        ("preset", ctypes.c_int),
+        ("profile", ctypes.c_int),
     ]
 
 
@@ -68,6 +70,10 @@ class Cu264DecFrame(ctypes.Structure):
 LIB.cu264_probe.argtypes = [ctypes.c_char_p, ctypes.c_int]
 LIB.cu264_probe.restype = ctypes.c_int
 LIB.cu264_enc_config_default.argtypes = [ctypes.POINTER(Cu264EncConfig), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+LIB.cu264_enc_config_preset.argtypes = [ctypes.POINTER(Cu264EncConfig), ctypes.c_char_p]
+LIB.cu264_enc_config_preset.restype = ctypes.c_int
+LIB.cu264_enc_config_profile.argtypes = [ctypes.POINTER(Cu264EncConfig), ctypes.c_char_p]
+LIB.cu264_enc_config_profile.restype = ctypes.c_int
 LIB.cu264_enc_create.argtypes = [ctypes.POINTER(Cu264EncConfig)]
 LIB.cu264_enc_create.restype = ctypes.c_void_p
 LIB.cu264_enc_encode_nv12.argtypes = [
@@ -213,13 +219,16 @@ def verify_bitexact(name: str, h264_path: Path, w: int, h: int):
     print(f"[PASS] {name}: {len(ff)} frames ({w}x{h}) BIT-EXACT match vs ffmpeg (max_diff Y={max_dy}, U={max_du}, V={max_dv})!")
 
 
-def run_cu264_encoder_test(enable_deblock: int) -> tuple[Path, list[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+def run_cu264_encoder_test(enable_deblock: int, preset: str = "medium") -> tuple[Path, list[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
     w, h, n = 1280, 720, 120
     cfg = Cu264EncConfig()
     LIB.cu264_enc_config_default(ctypes.byref(cfg), w, h, 60, 4500)
+    assert LIB.cu264_enc_config_preset(ctypes.byref(cfg), preset.encode()) == 0
+    assert LIB.cu264_enc_config_profile(ctypes.byref(cfg), b"baseline") == 0
     cfg.enable_deblock = enable_deblock
-    cfg.enable_halfpel = 1
-    cfg.enable_p_intra = 1
+    if preset == "medium":
+        cfg.enable_halfpel = 1
+        cfg.enable_p_intra = 1
     enc = LIB.cu264_enc_create(ctypes.byref(cfg))
     assert enc
 
@@ -256,8 +265,8 @@ def run_cu264_encoder_test(enable_deblock: int) -> tuple[Path, list[tuple[np.nda
             p_intra_cnt += st.intra_mbs
 
     LIB.cu264_enc_destroy(enc)
-    tag = "deblock" if enable_deblock else "nodeblock"
-    h264_path = TMPD / (f"cu264_v2_{tag}.h264")
+    deblock_str = "deblock" if enable_deblock else "nodeblock"
+    h264_path = TMPD / (f"cu264_v2_{preset}_{deblock_str}.h264")
     h264_path.write_bytes(bytes(out_bytes))
 
     dec_ff = decode_with_ffmpeg(h264_path, w, h)
@@ -266,7 +275,7 @@ def run_cu264_encoder_test(enable_deblock: int) -> tuple[Path, list[tuple[np.nda
     avg_pack = float(np.mean(pack_ms))
     fps = 1000.0 / (avg_gpu + avg_pack)
     print(
-        f"[PASS] cu264_enc ({tag}, halfpel=1, p_intra={p_intra_cnt} MBs): "
+        f"[PASS] cu264_enc ({preset}/{deblock_str}, halfpel={cfg.enable_halfpel}, p_intra={p_intra_cnt} MBs): "
         f"GPU={avg_gpu:.2f}ms + CAVLC={avg_pack:.2f}ms = {avg_gpu+avg_pack:.2f}ms/f ({fps:.1f} FPS), "
         f"Y-PSNR min={min(psnrs):.2f} dB avg={np.mean(psnrs):.2f} dB, last={psnrs[-1]:.2f} dB"
     )
@@ -303,13 +312,17 @@ def main():
     assert LIB.cu264_probe(dev, 128) == 1
     print(f"GPU Probe: {dev.value.decode()}")
 
-    # Milestone 2 Gate: Encoder v2 (deblocking ON & OFF)
-    p_deb, _ = run_cu264_encoder_test(enable_deblock=1)
-    p_nodeb, _ = run_cu264_encoder_test(enable_deblock=0)
+    # Milestone 2 Gate: Encoder v2 (deblocking ON & OFF, plus fast presets)
+    p_deb, _ = run_cu264_encoder_test(enable_deblock=1, preset="medium")
+    p_nodeb, _ = run_cu264_encoder_test(enable_deblock=0, preset="medium")
+    p_ultra, _ = run_cu264_encoder_test(enable_deblock=0, preset="ultrafast")
+    p_super, _ = run_cu264_encoder_test(enable_deblock=1, preset="superfast")
 
     # Milestone 3 Gate A: cu264 Decoder vs ffmpeg on cu264 own bitstreams
     verify_bitexact("cu264_self_deblock", p_deb, 1280, 720)
     verify_bitexact("cu264_self_nodeblock", p_nodeb, 1280, 720)
+    verify_bitexact("cu264_self_ultrafast", p_ultra, 1280, 720)
+    verify_bitexact("cu264_self_superfast", p_super, 1280, 720)
 
     # Milestone 3 Gate B: cu264 Decoder vs ffmpeg on external libx264 Baseline bitstreams!
     x264_1 = TMPD / ("test_x264_720_deb_ref3.h264")

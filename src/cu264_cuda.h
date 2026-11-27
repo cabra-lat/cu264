@@ -16,6 +16,7 @@ typedef struct CUctx_st *CUcontext;
 typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
 typedef struct CUstream_st *CUstream;
+typedef struct CUevent_st *CUevent;
 typedef struct CUgraph_st *CUgraph;
 typedef struct CUgraphExec_st *CUgraphExec;
 typedef struct CUgraphNode_st *CUgraphNode;
@@ -23,7 +24,19 @@ typedef uint64_t CUdeviceptr;
 
 #define CU264_CTX_BLOCKING_SYNC          0x04u
 #define CU264_STREAM_NON_BLOCKING        0x01u
+#define CU264_EVENT_DISABLE_TIMING       0x02u
 #define CU264_STREAM_CAPTURE_THREAD_LOCAL 0x01u
+
+/* k_pframe_me me_flags bitmask (must match cu264_kernels.cu) */
+#define CU264_MEF_HALFPEL    (1 << 0)
+#define CU264_MEF_PINTRA     (1 << 1)
+#define CU264_MEF_SPLIT      (1 << 2)
+#define CU264_MEF_QPEL_SHIFT 3         /* bits 3..4: 0=none, 1=4-pt axial, 2=8-pt full */
+#define CU264_MEF_COARSE_SUB (1 << 5)  /* 2:1 row-subsampled coarse search */
+#define CU264_MEF_FINE_SHIFT 6         /* bits 6..7: 0=5x5 2:1, 1=5x5 full, 2=7x7 full */
+#define CU264_MEF_FAST_WIN   (1 << 8)  /* 47x47 integer-only shared load (no 6-tap halo) */
+#define CU264_MEF_SLOW_RDO   (1 << 9)  /* relaxed split / intra RDO thresholds */
+#define CU264_PF_NO_AQ       (1 << 8)  /* OR'd into qp arg of k_pframe_encode_mb */
 
 typedef CUresult (*pfn_cuInit)(unsigned int);
 typedef CUresult (*pfn_cuDeviceGetCount)(int *);
@@ -58,11 +71,16 @@ typedef CUresult (*pfn_cuGraphInstantiate)(CUgraphExec *, CUgraph, CUgraphNode *
 typedef CUresult (*pfn_cuGraphLaunch)(CUgraphExec, CUstream);
 typedef CUresult (*pfn_cuGraphDestroy)(CUgraph);
 typedef CUresult (*pfn_cuGraphExecDestroy)(CUgraphExec);
+typedef CUresult (*pfn_cuEventCreate)(CUevent *, unsigned int);
+typedef CUresult (*pfn_cuEventDestroy)(CUevent);
+typedef CUresult (*pfn_cuEventRecord)(CUevent, CUstream);
+typedef CUresult (*pfn_cuEventSynchronize)(CUevent);
 
 typedef struct {
     void *so;
     int ready;
     int has_graphs;
+    int has_events;
     pfn_cuInit cuInit;
     pfn_cuDeviceGetCount cuDeviceGetCount;
     pfn_cuDeviceGet cuDeviceGet;
@@ -92,6 +110,10 @@ typedef struct {
     pfn_cuGraphLaunch cuGraphLaunch;
     pfn_cuGraphDestroy cuGraphDestroy;
     pfn_cuGraphExecDestroy cuGraphExecDestroy;
+    pfn_cuEventCreate cuEventCreate;
+    pfn_cuEventDestroy cuEventDestroy_v2;
+    pfn_cuEventRecord cuEventRecord;
+    pfn_cuEventSynchronize cuEventSynchronize;
 } Cu264CudaApi;
 
 extern Cu264CudaApi g_cu264_cu;

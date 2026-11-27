@@ -90,6 +90,20 @@ int cu264_load_cuda(void) {
         g_cu264_cu.cuGraphExecDestroy
     ) ? 1 : 0;
 
+    g_cu264_cu.cuEventCreate = (pfn_cuEventCreate)dlsym(so, "cuEventCreate");
+    g_cu264_cu.cuEventDestroy_v2 = (pfn_cuEventDestroy)dlsym(so, "cuEventDestroy_v2");
+    if (!g_cu264_cu.cuEventDestroy_v2) {
+        g_cu264_cu.cuEventDestroy_v2 = (pfn_cuEventDestroy)dlsym(so, "cuEventDestroy");
+    }
+    g_cu264_cu.cuEventRecord = (pfn_cuEventRecord)dlsym(so, "cuEventRecord");
+    g_cu264_cu.cuEventSynchronize = (pfn_cuEventSynchronize)dlsym(so, "cuEventSynchronize");
+    g_cu264_cu.has_events = (
+        g_cu264_cu.cuEventCreate &&
+        g_cu264_cu.cuEventDestroy_v2 &&
+        g_cu264_cu.cuEventRecord &&
+        g_cu264_cu.cuEventSynchronize
+    ) ? 1 : 0;
+
     if (g_cu264_cu.cuInit(0) != 0) return 0;
     int cnt = 0;
     if (g_cu264_cu.cuDeviceGetCount(&cnt) != 0 || cnt <= 0) return 0;

@@ -305,6 +305,8 @@ typedef struct {
     int orig_w, orig_h;
     int width, height, fps, bitrate_kbps, gop_size;
     int enable_deblock, enable_halfpel, enable_p_intra;
+    int preset, profile;
+    int me_flags, enable_aq;
     int mb_w, mb_h, num_mbs;
     int frame_idx;
     int frames_since_idr;
@@ -322,6 +324,8 @@ typedef struct {
     CUcontext  cu_ctx;
     CUmodule   cu_mod;
     CUstream   stream;
+    CUstream   d2h_stream;
+    CUevent    ev_enc_done;
     CUfunction fn_me;
     CUfunction fn_pframe;
     CUfunction fn_iframe;
@@ -942,10 +946,92 @@ void cu264_enc_config_default(Cu264EncConfig *cfg, int width, int height, int fp
     cfg->enable_deblock = 1;
     cfg->enable_halfpel = 1;
     cfg->enable_p_intra = 1;
+    cfg->preset = CU264_PRESET_MEDIUM;
+    cfg->profile = CU264_PROFILE_BASELINE;
+}
+
+int cu264_enc_config_preset(Cu264EncConfig *cfg, const char *preset_name) {
+    if (!cfg || !preset_name) return -1;
+    if (!strcmp(preset_name, "ultrafast")) {
+        cfg->preset = CU264_PRESET_ULTRAFAST;
+        cfg->enable_deblock = 0;
+        cfg->enable_halfpel = 0;
+        cfg->enable_p_intra = 0;
+    } else if (!strcmp(preset_name, "superfast")) {
+        cfg->preset = CU264_PRESET_SUPERFAST;
+        cfg->enable_deblock = 1;
+        cfg->enable_halfpel = 0;
+        cfg->enable_p_intra = 0;
+    } else if (!strcmp(preset_name, "veryfast")) {
+        cfg->preset = CU264_PRESET_VERYFAST;
+        cfg->enable_deblock = 1;
+        cfg->enable_halfpel = 1;
+        cfg->enable_p_intra = 1;
+    } else if (!strcmp(preset_name, "faster")) {
+        cfg->preset = CU264_PRESET_FASTER;
+        cfg->enable_deblock = 1;
+        cfg->enable_halfpel = 1;
+        cfg->enable_p_intra = 1;
+    } else if (!strcmp(preset_name, "fast")) {
+        cfg->preset = CU264_PRESET_FAST;
+        cfg->enable_deblock = 1;
+        cfg->enable_halfpel = 1;
+        cfg->enable_p_intra = 1;
+    } else if (!strcmp(preset_name, "medium")) {
+        cfg->preset = CU264_PRESET_MEDIUM;
+        cfg->enable_deblock = 1;
+        cfg->enable_halfpel = 1;
+        cfg->enable_p_intra = 1;
+    } else if (!strcmp(preset_name, "slow") || !strcmp(preset_name, "slower") || !strcmp(preset_name, "veryslow")) {
+        cfg->preset = CU264_PRESET_SLOW;
+        cfg->enable_deblock = 1;
+        cfg->enable_halfpel = 1;
+        cfg->enable_p_intra = 1;
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+int cu264_enc_config_profile(Cu264EncConfig *cfg, const char *profile_name) {
+    if (!cfg || !profile_name) return -1;
+    if (!strcmp(profile_name, "baseline") || !strcmp(profile_name, "constrained_baseline") ||
+        !strcmp(profile_name, "constrained-baseline")) {
+        cfg->profile = CU264_PROFILE_BASELINE;
+        return 0;
+    }
+    return -1;
+}
+
+static int enc_compute_me_flags(const Cu264EncCtx *c) {
+    int qpel = 2, split = 1, csub = 0, fine = 2, slow_rdo = 0;
+    switch (c->preset) {
+    case CU264_PRESET_ULTRAFAST: qpel = 0; split = 0; csub = 1; fine = 0; break;
+    case CU264_PRESET_SUPERFAST: qpel = 0; split = 0; csub = 1; fine = 1; break;
+    case CU264_PRESET_VERYFAST:  qpel = 0; split = 0; csub = 1; fine = 2; break;
+    case CU264_PRESET_FASTER:    qpel = 1; split = 0; csub = 1; fine = 2; break;
+    case CU264_PRESET_FAST:      qpel = 1; split = 1; csub = 0; fine = 2; break;
+    case CU264_PRESET_SLOW:      qpel = 2; split = 1; csub = 0; fine = 2; slow_rdo = 1; break;
+    case CU264_PRESET_MEDIUM:
+    default:                     qpel = 2; split = 1; csub = 0; fine = 2; break;
+    }
+    int flags = 0;
+    if (c->enable_halfpel) {
+        flags |= CU264_MEF_HALFPEL | (qpel << CU264_MEF_QPEL_SHIFT);
+    } else {
+        flags |= CU264_MEF_FAST_WIN;
+    }
+    if (c->enable_p_intra) flags |= CU264_MEF_PINTRA;
+    if (split)             flags |= CU264_MEF_SPLIT;
+    if (csub)              flags |= CU264_MEF_COARSE_SUB;
+    flags |= (fine << CU264_MEF_FINE_SHIFT);
+    if (slow_rdo)          flags |= CU264_MEF_SLOW_RDO;
+    return flags;
 }
 
 void *cu264_enc_create(const Cu264EncConfig *cfg) {
     if (!cfg || cfg->width <= 0 || cfg->height <= 0) return NULL;
+    if (cfg->profile != CU264_PROFILE_BASELINE) return NULL;
     if (!cu264_load_cuda()) return NULL;
 
     Cu264EncCtx *c = (Cu264EncCtx *)calloc(1, sizeof(Cu264EncCtx));
@@ -960,6 +1046,11 @@ void *cu264_enc_create(const Cu264EncConfig *cfg) {
     c->enable_deblock = cfg->enable_deblock ? 1 : 0;
     c->enable_halfpel = cfg->enable_halfpel ? 1 : 0;
     c->enable_p_intra = cfg->enable_p_intra ? 1 : 0;
+    c->preset = (cfg->preset >= CU264_PRESET_MEDIUM && cfg->preset <= CU264_PRESET_SLOW)
+              ? cfg->preset : CU264_PRESET_MEDIUM;
+    c->profile = cfg->profile;
+    c->enable_aq = (c->preset == CU264_PRESET_ULTRAFAST) ? 0 : 1;
+    c->me_flags = enc_compute_me_flags(c);
     c->mb_w = c->width >> 4;
     c->mb_h = c->height >> 4;
     c->num_mbs = c->mb_w * c->mb_h;
@@ -983,6 +1074,10 @@ void *cu264_enc_create(const Cu264EncConfig *cfg) {
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_aq_resolve, c->cu_mod, "k_aq_resolve") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_deblock, c->cu_mod, "k_deblock_enc_diag") != 0) goto fail;
     if (g_cu264_cu.cuStreamCreate(&c->stream, 0) != 0) goto fail;
+    if (g_cu264_cu.cuStreamCreate(&c->d2h_stream, CU264_STREAM_NON_BLOCKING) != 0) c->d2h_stream = NULL;
+    if (g_cu264_cu.has_events) {
+        if (g_cu264_cu.cuEventCreate(&c->ev_enc_done, CU264_EVENT_DISABLE_TIMING) != 0) c->ev_enc_done = NULL;
+    }
 
     size_t y_sz = (size_t)c->width * c->height;
     size_t c_sz = (size_t)(c->width >> 1) * (c->height >> 1);
@@ -1088,23 +1183,31 @@ int cu264_enc_encode_nv12(
     int cw_bytes = c->orig_w;
     int ch_rows = (c->orig_h + 1) >> 1;
 
-    for (int y = 0; y < c->orig_h; y++) {
-        memcpy(c->h_src_y + (size_t)y * w, y_plane + (size_t)y * y_stride, (size_t)cw_bytes);
-        if (w > cw_bytes) memset(c->h_src_y + (size_t)y * w + cw_bytes, c->h_src_y[(size_t)y * w + cw_bytes - 1], (size_t)(w - cw_bytes));
+    if (cw_bytes == w && y_stride == w) {
+        memcpy(c->h_src_y, y_plane, (size_t)w * c->orig_h);
+    } else {
+        for (int y = 0; y < c->orig_h; y++) {
+            memcpy(c->h_src_y + (size_t)y * w, y_plane + (size_t)y * y_stride, (size_t)cw_bytes);
+            if (w > cw_bytes) memset(c->h_src_y + (size_t)y * w + cw_bytes, c->h_src_y[(size_t)y * w + cw_bytes - 1], (size_t)(w - cw_bytes));
+        }
     }
     for (int y = c->orig_h; y < h; y++) {
         memcpy(c->h_src_y + (size_t)y * w, c->h_src_y + (size_t)(c->orig_h - 1) * w, (size_t)w);
     }
 
     int ch = h >> 1;
-    for (int y = 0; y < ch_rows; y++) {
-        memcpy(c->h_src_uv + (size_t)y * w, uv_plane + (size_t)y * uv_stride, (size_t)cw_bytes);
-        if (w > cw_bytes) {
-            uint8_t lu = c->h_src_uv[(size_t)y * w + cw_bytes - 2];
-            uint8_t lv = c->h_src_uv[(size_t)y * w + cw_bytes - 1];
-            for (int x = cw_bytes; x < w; x += 2) {
-                c->h_src_uv[(size_t)y * w + x + 0] = lu;
-                c->h_src_uv[(size_t)y * w + x + 1] = lv;
+    if (cw_bytes == w && uv_stride == w) {
+        memcpy(c->h_src_uv, uv_plane, (size_t)w * ch_rows);
+    } else {
+        for (int y = 0; y < ch_rows; y++) {
+            memcpy(c->h_src_uv + (size_t)y * w, uv_plane + (size_t)y * uv_stride, (size_t)cw_bytes);
+            if (w > cw_bytes) {
+                uint8_t lu = c->h_src_uv[(size_t)y * w + cw_bytes - 2];
+                uint8_t lv = c->h_src_uv[(size_t)y * w + cw_bytes - 1];
+                for (int x = cw_bytes; x < w; x += 2) {
+                    c->h_src_uv[(size_t)y * w + x + 0] = lu;
+                    c->h_src_uv[(size_t)y * w + x + 1] = lv;
+                }
             }
         }
     }
@@ -1118,6 +1221,7 @@ int cu264_enc_encode_nv12(
     int is_idr = (c->frame_idx == 0) || force_idr || (c->frames_since_idr >= c->gop_size);
     int qp = c->cur_qp;
     int intra_mbs = 0;
+    int deblock_async = 0;
 
     if (is_idr) {
         int i_qp = select_idr_qp(c, qp);
@@ -1128,12 +1232,13 @@ int cu264_enc_encode_nv12(
         g_cu264_cu.cuMemsetD32Async(c->d_scalar, 0, 5, c->stream);
         g_cu264_cu.cuMemsetD32Async(c->d_scalar + 20, c->aq_pivot, 1, c->stream);
         int mb_w = c->mb_w, mb_h = c->mb_h;
-        int e_hp = c->enable_halfpel, e_pi = c->enable_p_intra;
+        int me_flags = c->me_flags;
+        int pf_qp = qp | (c->enable_aq ? 0 : CU264_PF_NO_AQ);
         int prev_valid = (c->frames_since_idr > 1) ? 1 : 0;
 
-        void *me_args[13] = {
+        void *me_args[12] = {
             &c->d_src_y, &c->d_ref_y, &c->d_meta, &c->d_prev_meta, &c->d_scalar,
-            &w, &h, &mb_w, &mb_h, &e_hp, &e_pi, &qp, &prev_valid
+            &w, &h, &mb_w, &mb_h, &me_flags, &qp, &prev_valid
         };
         g_cu264_cu.cuLaunchKernel(c->fn_me, (unsigned)c->num_mbs, 1, 1, 64, 1, 1, 0, c->stream, me_args, NULL);
 
@@ -1142,12 +1247,15 @@ int cu264_enc_encode_nv12(
             &c->d_ref_y, &c->d_ref_u, &c->d_ref_v,
             &c->d_rec_y, &c->d_rec_u, &c->d_rec_v,
             &c->d_meta, &c->d_nz_blocks, &c->d_scalar,
-            &w, &h, &mb_w, &qp
+            &w, &h, &mb_w, &pf_qp
         };
         g_cu264_cu.cuLaunchKernel(c->fn_pframe, (unsigned)c->num_mbs, 1, 1, 32, 1, 1, 0, c->stream, pf_args, NULL);
 
-        // Read scalar counts to see scene-cut or P-frame Intra MBs
+        int fast_no_pi_no_db = (!c->enable_p_intra && !c->enable_deblock);
         g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_scalar, c->d_scalar, sizeof(uint32_t) * 6, c->stream);
+        if (fast_no_pi_no_db) {
+            g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->stream);
+        }
         g_cu264_cu.cuStreamSynchronize(c->stream);
 
         uint32_t avg_mb_sad = c->h_scalar[1] / (uint32_t)c->num_mbs;
@@ -1159,27 +1267,68 @@ int cu264_enc_encode_nv12(
             intra_mbs = c->num_mbs;
         } else {
             intra_mbs = (int)c->h_scalar[2];
-            if (intra_mbs > 0) {
-                launch_iframe_wavefront(c, qp, 1);
-                g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_scalar, c->d_scalar, sizeof(uint32_t) * 6, c->stream);
-            }
-            g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->stream);
-            if (c->enable_deblock) launch_enc_deblock(c, qp);
-            g_cu264_cu.cuStreamSynchronize(c->stream);
-            if (c->num_mbs > 0) {
-                c->aq_pivot = (c->h_scalar[4] + (uint32_t)(c->num_mbs / 2)) / (uint32_t)c->num_mbs;
-            }
-
-            uint32_t nz_cnt = c->h_scalar[0];
-            if (nz_cnt > (uint32_t)(c->num_mbs * 27)) nz_cnt = (uint32_t)(c->num_mbs * 27);
-            if (nz_cnt > 0) {
-                g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_nz_blocks, c->d_nz_blocks, (size_t)nz_cnt * 16 * sizeof(int16_t), c->stream);
+            if (fast_no_pi_no_db) {
+                if (c->num_mbs > 0) {
+                    c->aq_pivot = (c->h_scalar[4] + (uint32_t)(c->num_mbs / 2)) / (uint32_t)c->num_mbs;
+                }
+                uint32_t nz_cnt = c->h_scalar[0];
+                if (nz_cnt > (uint32_t)(c->num_mbs * 27)) nz_cnt = (uint32_t)(c->num_mbs * 27);
+                if (nz_cnt > 0) {
+                    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_nz_blocks, c->d_nz_blocks, (size_t)nz_cnt * 16 * sizeof(int16_t), c->stream);
+                    g_cu264_cu.cuStreamSynchronize(c->stream);
+                }
+            } else if (c->d2h_stream && c->ev_enc_done) {
+                if (intra_mbs > 0) {
+                    launch_iframe_wavefront(c, qp, 1);
+                    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_scalar, c->d_scalar, sizeof(uint32_t) * 6, c->stream);
+                    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->stream);
+                    g_cu264_cu.cuEventRecord(c->ev_enc_done, c->stream);
+                    if (c->enable_deblock) { launch_enc_deblock(c, qp); deblock_async = 1; }
+                    g_cu264_cu.cuEventSynchronize(c->ev_enc_done);
+                    if (c->num_mbs > 0) {
+                        c->aq_pivot = (c->h_scalar[4] + (uint32_t)(c->num_mbs / 2)) / (uint32_t)c->num_mbs;
+                    }
+                    uint32_t nz_cnt = c->h_scalar[0];
+                    if (nz_cnt > (uint32_t)(c->num_mbs * 27)) nz_cnt = (uint32_t)(c->num_mbs * 27);
+                    if (nz_cnt > 0) {
+                        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_nz_blocks, c->d_nz_blocks, (size_t)nz_cnt * 16 * sizeof(int16_t), c->d2h_stream);
+                        g_cu264_cu.cuStreamSynchronize(c->d2h_stream);
+                    }
+                } else {
+                    if (c->num_mbs > 0) {
+                        c->aq_pivot = (c->h_scalar[4] + (uint32_t)(c->num_mbs / 2)) / (uint32_t)c->num_mbs;
+                    }
+                    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->d2h_stream);
+                    uint32_t nz_cnt = c->h_scalar[0];
+                    if (nz_cnt > (uint32_t)(c->num_mbs * 27)) nz_cnt = (uint32_t)(c->num_mbs * 27);
+                    if (nz_cnt > 0) {
+                        g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_nz_blocks, c->d_nz_blocks, (size_t)nz_cnt * 16 * sizeof(int16_t), c->d2h_stream);
+                    }
+                    if (c->enable_deblock) { launch_enc_deblock(c, qp); deblock_async = 1; }
+                    g_cu264_cu.cuStreamSynchronize(c->d2h_stream);
+                }
+            } else {
+                if (intra_mbs > 0) {
+                    launch_iframe_wavefront(c, qp, 1);
+                    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_scalar, c->d_scalar, sizeof(uint32_t) * 6, c->stream);
+                }
+                g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_meta, c->d_meta, (size_t)c->num_mbs * sizeof(Cu264EncMbMeta), c->stream);
+                if (c->enable_deblock) launch_enc_deblock(c, qp);
                 g_cu264_cu.cuStreamSynchronize(c->stream);
+                if (c->num_mbs > 0) {
+                    c->aq_pivot = (c->h_scalar[4] + (uint32_t)(c->num_mbs / 2)) / (uint32_t)c->num_mbs;
+                }
+                uint32_t nz_cnt = c->h_scalar[0];
+                if (nz_cnt > (uint32_t)(c->num_mbs * 27)) nz_cnt = (uint32_t)(c->num_mbs * 27);
+                if (nz_cnt > 0) {
+                    g_cu264_cu.cuMemcpyDtoHAsync_v2(c->h_nz_blocks, c->d_nz_blocks, (size_t)nz_cnt * 16 * sizeof(int16_t), c->stream);
+                    g_cu264_cu.cuStreamSynchronize(c->stream);
+                }
             }
         }
     }
 
-    double t_gpu_end = cu264_mono_ms();
+    double t_pack_start = cu264_mono_ms();
 
     Cu264BitWriter bw;
     bw_init(&bw, c->out_buf, c->out_cap);
@@ -1192,6 +1341,10 @@ int cu264_enc_encode_nv12(
     } else {
         pack_pframe(&bw, c, qp, c->frames_since_idr, &skip_pct);
     }
+
+    double t_pack_done = cu264_mono_ms();
+    if (deblock_async) g_cu264_cu.cuStreamSynchronize(c->stream);
+    double t_end = cu264_mono_ms();
 
     swap_refs(c);
     c->frame_idx++;
@@ -1230,11 +1383,11 @@ int cu264_enc_encode_nv12(
     if (c->cur_qp > 51) c->cur_qp = 51;
     if (c->cur_qp < 10) c->cur_qp = 10;
 
-    double t_pack_end = cu264_mono_ms();
     if (out_buf) *out_buf = c->out_buf;
     if (out_stats) {
-        out_stats->gpu_ms = t_gpu_end - t0;
-        out_stats->pack_ms = t_pack_end - t_gpu_end;
+        double pack_ms = t_pack_done - t_pack_start;
+        out_stats->gpu_ms = (t_end - t0) - pack_ms;
+        out_stats->pack_ms = pack_ms;
         out_stats->qp = qp;
         out_stats->skip_pct = is_idr ? 0.0 : skip_pct;
         out_stats->intra_mbs = intra_mbs;
@@ -1250,6 +1403,7 @@ void cu264_enc_destroy(void *enc) {
     if (c->cu_ctx && g_cu264_cu.ready) {
         g_cu264_cu.cuCtxSetCurrent(c->cu_ctx);
         if (c->stream) g_cu264_cu.cuStreamSynchronize(c->stream);
+        if (c->d2h_stream) g_cu264_cu.cuStreamSynchronize(c->d2h_stream);
     }
     free(c->out_buf);
     free(c->nz_y);
@@ -1276,6 +1430,8 @@ void cu264_enc_destroy(void *enc) {
         if (c->d_eff_qp) g_cu264_cu.cuMemFree_v2(c->d_eff_qp);
         if (c->d_nz_blocks) g_cu264_cu.cuMemFree_v2(c->d_nz_blocks);
         if (c->d_scalar) g_cu264_cu.cuMemFree_v2(c->d_scalar);
+        if (c->ev_enc_done && g_cu264_cu.has_events) g_cu264_cu.cuEventDestroy_v2(c->ev_enc_done);
+        if (c->d2h_stream) g_cu264_cu.cuStreamDestroy_v2(c->d2h_stream);
         if (c->stream) g_cu264_cu.cuStreamDestroy_v2(c->stream);
         if (c->cu_mod) g_cu264_cu.cuModuleUnload(c->cu_mod);
         if (c->cu_ctx) g_cu264_cu.cuCtxDestroy_v2(c->cu_ctx);

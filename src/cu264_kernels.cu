@@ -206,10 +206,54 @@ __device__ int mc_luma_qpel_sample(const uint8_t *ref_y, int w, int h, int qpx, 
 }
 
 /* ── Shared-memory helpers for k_pframe_me & k_pframe_encode_mb ── */
+#define ME_SREF_W 56
+#define ME_SREF_W4 14
+
 __device__ __forceinline__ int h6_shared(const uint8_t *s_ref, int rx, int ry) {
-    const uint8_t *row = &s_ref[ry * 54];
+    const uint8_t *row = &s_ref[ry * ME_SREF_W];
     return (int)row[rx - 2] - 5 * (int)row[rx - 1] + 20 * (int)row[rx]
          + 20 * (int)row[rx + 1] - 5 * (int)row[rx + 2] + (int)row[rx + 3];
+}
+
+__device__ __forceinline__ unsigned sad4_acc(unsigned a, unsigned b, unsigned acc) {
+    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(acc) : "r"(a), "r"(b), "r"(acc));
+    return acc;
+}
+
+__device__ __forceinline__ unsigned shf_u32_r(unsigned w0, unsigned w1, int sh_bits) {
+    unsigned r;
+    asm("shf.r.wrap.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(w0), "r"(w1), "r"(sh_bits));
+    return r;
+}
+
+__device__ __forceinline__ void sad_row16_split_u32(
+    const uint32_t *sp32, const uint32_t *rp32, int sh_bits, unsigned *hl, unsigned *hr
+) {
+    unsigned u0 = rp32[0], u1 = rp32[1], u2 = rp32[2], u3 = rp32[3], u4 = rp32[4];
+    *hl = sad4_acc(sp32[0], shf_u32_r(u0, u1, sh_bits), *hl);
+    *hl = sad4_acc(sp32[1], shf_u32_r(u1, u2, sh_bits), *hl);
+    *hr = sad4_acc(sp32[2], shf_u32_r(u2, u3, sh_bits), *hr);
+    *hr = sad4_acc(sp32[3], shf_u32_r(u3, u4, sh_bits), *hr);
+}
+
+__device__ __forceinline__ unsigned sad_row16_u32(
+    const uint32_t *sp32, const uint32_t *rp32, int sh_bits, unsigned acc
+) {
+    unsigned u0 = rp32[0], u1 = rp32[1], u2 = rp32[2], u3 = rp32[3], u4 = rp32[4];
+    acc = sad4_acc(sp32[0], shf_u32_r(u0, u1, sh_bits), acc);
+    acc = sad4_acc(sp32[1], shf_u32_r(u1, u2, sh_bits), acc);
+    acc = sad4_acc(sp32[2], shf_u32_r(u2, u3, sh_bits), acc);
+    acc = sad4_acc(sp32[3], shf_u32_r(u3, u4, sh_bits), acc);
+    return acc;
+}
+
+__device__ __forceinline__ unsigned sad_row8_u32(
+    const uint32_t *sp32, const uint32_t *rp32, int sh_bits, unsigned acc
+) {
+    unsigned u0 = rp32[0], u1 = rp32[1], u2 = rp32[2];
+    acc = sad4_acc(sp32[0], shf_u32_r(u0, u1, sh_bits), acc);
+    acc = sad4_acc(sp32[1], shf_u32_r(u1, u2, sh_bits), acc);
+    return acc;
 }
 
 __device__ __forceinline__ int mc_luma_shared_fast(
@@ -325,6 +369,40 @@ __device__ __forceinline__ void inverse_dct4x4_add_clip(const int d[16], const P
     }
 }
 
+__device__ __forceinline__ void inverse_dct4x4_add_clip_u32(const int d[16], const uint8_t *pred, uint8_t *dst, int dst_stride) {
+    int tmp[16];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        int d0 = d[r * 4 + 0], d1 = d[r * 4 + 1], d2 = d[r * 4 + 2], d3 = d[r * 4 + 3];
+        int e0 = d0 + d2;
+        int e1 = d0 - d2;
+        int e2 = (d1 >> 1) - d3;
+        int e3 = d1 + (d3 >> 1);
+        tmp[r * 4 + 0] = e0 + e3;
+        tmp[r * 4 + 1] = e1 + e2;
+        tmp[r * 4 + 2] = e1 - e2;
+        tmp[r * 4 + 3] = e0 - e3;
+    }
+    uint32_t row0 = 0, row1 = 0, row2 = 0, row3 = 0;
+    #pragma unroll
+    for (int c = 0; c < 4; c++) {
+        int d0 = tmp[0 + c], d1 = tmp[4 + c], d2 = tmp[8 + c], d3 = tmp[12 + c];
+        int e0 = d0 + d2;
+        int e1 = d0 - d2;
+        int e2 = (d1 >> 1) - d3;
+        int e3 = d1 + (d3 >> 1);
+        int sh = c * 8;
+        row0 |= (uint32_t)clampi(pred[0 * 4 + c] + ((e0 + e3 + 32) >> 6), 0, 255) << sh;
+        row1 |= (uint32_t)clampi(pred[1 * 4 + c] + ((e1 + e2 + 32) >> 6), 0, 255) << sh;
+        row2 |= (uint32_t)clampi(pred[2 * 4 + c] + ((e1 - e2 + 32) >> 6), 0, 255) << sh;
+        row3 |= (uint32_t)clampi(pred[3 * 4 + c] + ((e0 - e3 + 32) >> 6), 0, 255) << sh;
+    }
+    *(uint32_t *)&dst[0 * dst_stride] = row0;
+    *(uint32_t *)&dst[1 * dst_stride] = row1;
+    *(uint32_t *)&dst[2 * dst_stride] = row2;
+    *(uint32_t *)&dst[3 * dst_stride] = row3;
+}
+
 __device__ void hadamard4x4_fwd(const int in[16], int out[16]) {
     int tmp[16];
     #pragma unroll
@@ -409,7 +487,7 @@ __device__ __forceinline__ int me_qpel_pix(
     int tx = x + ox + 1;
     int ty = y + oy + 1;
     int tix = ty * T + tx;
-    int g0 = (int)gp[ty * 54 + tx];
+    int g0 = (int)gp[ty * ME_SREF_W + tx];
     int b0 = (int)hp_b[tix];
     int h0 = (int)hp_h[tix];
     int j0 = (int)hp_j[tix];
@@ -417,12 +495,12 @@ __device__ __forceinline__ int me_qpel_pix(
         if (fx == 0) return g0;
         if (fx == 1) return (g0 + b0 + 1) >> 1;
         if (fx == 2) return b0;
-        return ((int)gp[ty * 54 + tx + 1] + b0 + 1) >> 1;
+        return ((int)gp[ty * ME_SREF_W + tx + 1] + b0 + 1) >> 1;
     }
     if (fx == 0) {
         if (fy == 1) return (g0 + h0 + 1) >> 1;
         if (fy == 2) return h0;
-        return ((int)gp[(ty + 1) * 54 + tx] + h0 + 1) >> 1;
+        return ((int)gp[(ty + 1) * ME_SREF_W + tx] + h0 + 1) >> 1;
     }
     if (fx == 2) {
         if (fy == 2) return j0;
@@ -493,19 +571,19 @@ __device__ __forceinline__ int me_split_mv1_cost(
 }
 
 __device__ __forceinline__ int me_qpel_sref54(const uint8_t *s_ref, int rx, int ry, int fx, int fy) {
-    if (fx == 0 && fy == 0) return (int)s_ref[ry * 54 + rx];
+    if (fx == 0 && fy == 0) return (int)s_ref[ry * ME_SREF_W + rx];
     int b = clampi((h6_shared(s_ref, rx, ry + (fy == 3 ? 1 : 0)) + 16) >> 5, 0, 255);
     int vx = rx + (fx == 3 ? 1 : 0);
-    int v = (int)s_ref[(ry - 2) * 54 + vx] - 5 * (int)s_ref[(ry - 1) * 54 + vx]
-          + 20 * (int)s_ref[ry * 54 + vx] + 20 * (int)s_ref[(ry + 1) * 54 + vx]
-          - 5 * (int)s_ref[(ry + 2) * 54 + vx] + (int)s_ref[(ry + 3) * 54 + vx];
+    int v = (int)s_ref[(ry - 2) * ME_SREF_W + vx] - 5 * (int)s_ref[(ry - 1) * ME_SREF_W + vx]
+          + 20 * (int)s_ref[ry * ME_SREF_W + vx] + 20 * (int)s_ref[(ry + 1) * ME_SREF_W + vx]
+          - 5 * (int)s_ref[(ry + 2) * ME_SREF_W + vx] + (int)s_ref[(ry + 3) * ME_SREF_W + vx];
     int h = clampi((v + 16) >> 5, 0, 255);
     if (fy == 0) {
-        int ip = (fx == 1) ? (int)s_ref[ry * 54 + rx] : (int)s_ref[ry * 54 + rx + 1];
+        int ip = (fx == 1) ? (int)s_ref[ry * ME_SREF_W + rx] : (int)s_ref[ry * ME_SREF_W + rx + 1];
         return (fx == 2) ? b : ((ip + b + 1) >> 1);
     }
     if (fx == 0) {
-        int ip = (fy == 1) ? (int)s_ref[ry * 54 + rx] : (int)s_ref[(ry + 1) * 54 + rx];
+        int ip = (fy == 1) ? (int)s_ref[ry * ME_SREF_W + rx] : (int)s_ref[(ry + 1) * ME_SREF_W + rx];
         return (fy == 2) ? h : ((ip + h + 1) >> 1);
     }
     if (fx == 2 || fy == 2) {
@@ -525,7 +603,7 @@ extern "C" __global__ void k_pframe_me(
     const Cu264EncMbMeta * __restrict__ prev_meta,
     uint32_t * __restrict__ scalar_out, // [1]=frame_sad, [2]=intra_cnt
     int w, int h, int mb_w, int mb_h,
-    int enable_halfpel, int enable_p_intra, int qp, int prev_valid
+    int me_flags, int qp, int prev_valid
 ) {
     int mb_idx = blockIdx.x;
     if (mb_idx >= mb_w * mb_h) return;
@@ -534,9 +612,20 @@ extern "C" __global__ void k_pframe_me(
     int base_x = mb_x * 16;
     int base_y = mb_y * 16;
 
-    // 54x54 window with origin (base_x + win_x - 19, base_y + win_y - 19) covers local [-16,+15] + qpel/6-tap halo
-    __shared__ uint8_t s_ref[54 * 54];
-    __shared__ uint8_t s_src[16 * 16];
+    int enable_halfpel = (me_flags & 1);
+    int enable_p_intra = (me_flags >> 1) & 1;
+    int enable_split   = (me_flags >> 2) & 1;
+    int qpel_mode      = (me_flags >> 3) & 3;
+    int coarse_sub     = (me_flags >> 5) & 1;
+    int fine_mode      = (me_flags >> 6) & 3;
+    int fast_win       = (me_flags >> 8) & 1;
+    int slow_rdo       = (me_flags >> 9) & 1;
+
+    // 54x54 window (padded to stride ME_SREF_W=56 for 4-byte SIMD SAD) covers [-16,+15] + qpel/6-tap halo
+    __shared__ union { uint8_t u8[54 * ME_SREF_W]; uint32_t u32[54 * ME_SREF_W4]; } s_ref_u;
+    __shared__ union { uint8_t u8[16 * 16]; uint32_t u32[64]; } s_src_u;
+#define s_ref (s_ref_u.u8)
+#define s_src (s_src_u.u8)
     __shared__ int16_t s_h6[23 * 18];
     __shared__ uint8_t s_hp_b[18 * 18];
     __shared__ uint8_t s_hp_h[18 * 18];
@@ -595,20 +684,30 @@ extern "C" __global__ void k_pframe_me(
         s_win_y = 0;
     }
 
-    for (int idx = tid; idx < 54 * 54; idx += 64) {
-        int ry = idx / 54;
-        int rx = idx - ry * 54;
-        int gy = clampi(base_y - 19 + ry, 0, h - 1);
-        int gx = clampi(base_x - 19 + rx, 0, w - 1);
-        s_ref[idx] = ref_y[gy * w + gx];
+    if (fast_win) {
+        for (unsigned idx = (unsigned)tid; idx < 47u * 47u; idx += 64u) {
+            int ry = (int)(idx / 47u);
+            int rx = (int)(idx - (unsigned)ry * 47u);
+            int gy = clampi(base_y - 16 + ry, 0, h - 1);
+            int gx = clampi(base_x - 16 + rx, 0, w - 1);
+            s_ref[(ry + 3) * ME_SREF_W + (rx + 3)] = ref_y[gy * w + gx];
+        }
+    } else {
+        for (unsigned idx = (unsigned)tid; idx < 54u * 54u; idx += 64u) {
+            int ry = (int)(idx / 54u);
+            int rx = (int)(idx - (unsigned)ry * 54u);
+            int gy = clampi(base_y - 19 + ry, 0, h - 1);
+            int gx = clampi(base_x - 19 + rx, 0, w - 1);
+            s_ref[ry * ME_SREF_W + rx] = ref_y[gy * w + gx];
+        }
     }
     int src_sum_loc = 0;
-    for (int idx = tid; idx < 256; idx += 64) {
-        int sy = idx >> 4;
-        int sx = idx & 15;
-        uint8_t sv = src_y[(base_y + sy) * w + (base_x + sx)];
-        s_src[idx] = sv;
-        src_sum_loc += (int)sv;
+    {
+        int sy = tid >> 2;
+        int sx4 = (tid & 3) * 4;
+        uint32_t sv4 = *(const uint32_t *)&src_y[(base_y + sy) * w + (base_x + sx4)];
+        s_src_u.u32[tid] = sv4;
+        if (enable_p_intra) src_sum_loc = (int)sad4_acc(sv4, 0u, 0u);
     }
     __syncthreads();
 
@@ -618,13 +717,16 @@ extern "C" __global__ void k_pframe_me(
     int pmv_dy = clampi((pmvy_q + (pmvy_q >= 0 ? 2 : -2)) / 4, -44, 44);
 
     // Parallel sum of s_src for Intra DC estimate
-    s_cands[tid] = src_sum_loc;
-    __syncthreads();
-    for (int off = 32; off > 0; off >>= 1) {
-        if (tid < off) s_cands[tid] += s_cands[tid + off];
+    int mb_mean = 128;
+    if (enable_p_intra) {
+        s_cands[tid] = src_sum_loc;
         __syncthreads();
+        for (int off = 32; off > 0; off >>= 1) {
+            if (tid < off) s_cands[tid] += s_cands[tid + off];
+            __syncthreads();
+        }
+        mb_mean = (s_cands[0] + 128) >> 8;
     }
-    int mb_mean = (s_cands[0] + 128) >> 8;
 
     // Zero MV (0,0) SAD + 16x8 / 8x16 partition sums
     int psum = 0;
@@ -633,7 +735,7 @@ extern "C" __global__ void k_pframe_me(
         int p = tid * 4 + k;
         int py = p >> 4;
         int px = p & 15;
-        psum += iabs((int)s_src[p] - (int)s_ref[(19 + py) * 54 + (19 + px)]);
+        psum += iabs((int)s_src[p] - (int)s_ref[(19 + py) * ME_SREF_W + (19 + px)]);
     }
     {
         int v0 = psum;
@@ -655,10 +757,24 @@ extern "C" __global__ void k_pframe_me(
     int sad0 = sad0_t + sad0_b;
     int sad0_r = sad0 - sad0_l;
     int mc0 = me_mv_cost(0, 0, pmvx_q, pmvy_q, lam, zero_bias, prev_valid);
-    int smc0 = me_split_mv0_cost(0, 0, pmvx_q, pmvy_q, lam, prev_valid);
+    int smc0 = enable_split ? me_split_mv0_cost(0, 0, pmvx_q, pmvy_q, lam, prev_valid) : 0;
     int cost0 = sad0 + mc0;
 
-    // Coarse stride-4 7x7 search on [-12, +12] + 15 extra slots (recording 16x8 / 8x16 quadrant costs for free!)
+    if (sad0 == 0 && mc0 <= 0) {
+        if (tid == 0) {
+            meta[mb_idx].is_intra = 0;
+            meta[mb_idx].mvx = 0;
+            meta[mb_idx].mvy = 0;
+            meta[mb_idx].mv1x = 0;
+            meta[mb_idx].mv1y = 0;
+            meta[mb_idx].mb_mode = 0;
+            meta[mb_idx].chroma_mode = 0;
+            meta[mb_idx].luma_nz_mask = 0;
+        }
+        return;
+    }
+
+    // Coarse stride-4 7x7 search on [-12, +12] + 15 extra slots
     {
         int dx = 0, dy = 0, run_cand = 1;
         if (tid < 49) {
@@ -700,25 +816,40 @@ extern "C" __global__ void k_pframe_me(
         if (run_cand) {
             if (dx == 0 && dy == 0) {
                 cost = cost0;
-                ct = sad0_t + smc0; cb = sad0_b + smc0;
-                cl = sad0_l + smc0; cr = sad0_r + smc0;
-            } else {
+                if (enable_split) {
+                    ct = sad0_t + smc0; cb = sad0_b + smc0;
+                    cl = sad0_l + smc0; cr = sad0_r + smc0;
+                }
+            } else if (enable_split) {
                 int sq0 = 0, sq1 = 0, sq2 = 0, sq3 = 0;
                 int did = 0;
                 if (dx >= -16 && dx <= 15 && dy >= -16 && dy <= 15) {
                     int rx0 = 19 + dx;
                     int ry0 = 19 + dy;
-                    for (int y = 0; y < 16; y++) {
-                        const uint8_t *rp = &s_ref[(ry0 + y) * 54 + rx0];
-                        const uint8_t *sp = &s_src[y * 16];
-                        int hl = 0, hr = 0;
+                    int sh_bits = (rx0 & 3) * 8;
+                    const uint32_t *rp_base = &s_ref_u.u32[ry0 * ME_SREF_W4 + (rx0 >> 2)];
+                    unsigned q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+                    if (coarse_sub) {
                         #pragma unroll
-                        for (int x = 0; x < 8; x++) hl += iabs((int)sp[x] - (int)rp[x]);
+                        for (int y = 0; y < 8; y += 2) {
+                            sad_row16_split_u32(&s_src_u.u32[y * 4], &rp_base[y * ME_SREF_W4], sh_bits, &q0, &q1);
+                        }
                         #pragma unroll
-                        for (int x = 8; x < 16; x++) hr += iabs((int)sp[x] - (int)rp[x]);
-                        if (y < 8) { sq0 += hl; sq1 += hr; }
-                        else { sq2 += hl; sq3 += hr; }
+                        for (int y = 8; y < 16; y += 2) {
+                            sad_row16_split_u32(&s_src_u.u32[y * 4], &rp_base[y * ME_SREF_W4], sh_bits, &q2, &q3);
+                        }
+                        q0 <<= 1; q1 <<= 1; q2 <<= 1; q3 <<= 1;
+                    } else {
+                        #pragma unroll
+                        for (int y = 0; y < 8; y++) {
+                            sad_row16_split_u32(&s_src_u.u32[y * 4], &rp_base[y * ME_SREF_W4], sh_bits, &q0, &q1);
+                        }
+                        #pragma unroll
+                        for (int y = 8; y < 16; y++) {
+                            sad_row16_split_u32(&s_src_u.u32[y * 4], &rp_base[y * ME_SREF_W4], sh_bits, &q2, &q3);
+                        }
                     }
+                    sq0 = (int)q0; sq1 = (int)q1; sq2 = (int)q2; sq3 = (int)q3;
                     did = 1;
                 } else if (tid == 53 || tid == 54) {
                     for (int y = 0; y < 16; y++) {
@@ -742,11 +873,49 @@ extern "C" __global__ void k_pframe_me(
                     ct = (sq0 + sq1) + smvc; cb = (sq2 + sq3) + smvc;
                     cl = (sq0 + sq2) + smvc; cr = (sq1 + sq3) + smvc;
                 }
+            } else {
+                int sad = 0, did = 0;
+                if (dx >= -16 && dx <= 15 && dy >= -16 && dy <= 15) {
+                    int rx0 = 19 + dx;
+                    int ry0 = 19 + dy;
+                    int sh_bits = (rx0 & 3) * 8;
+                    const uint32_t *rp_base = &s_ref_u.u32[ry0 * ME_SREF_W4 + (rx0 >> 2)];
+                    unsigned usad = 0;
+                    if (coarse_sub) {
+                        #pragma unroll
+                        for (int y = 0; y < 16; y += 2) {
+                            usad = sad_row16_u32(&s_src_u.u32[y * 4], &rp_base[y * ME_SREF_W4], sh_bits, usad);
+                        }
+                        usad <<= 1;
+                    } else {
+                        #pragma unroll
+                        for (int y = 0; y < 16; y++) {
+                            usad = sad_row16_u32(&s_src_u.u32[y * 4], &rp_base[y * ME_SREF_W4], sh_bits, usad);
+                        }
+                    }
+                    sad = (int)usad;
+                    did = 1;
+                } else if (tid == 53 || tid == 54) {
+                    for (int y = 0; y < 16; y += (coarse_sub ? 2 : 1)) {
+                        int gy = clampi(base_y + dy + y, 0, h - 1);
+                        const uint8_t *rp = &ref_y[gy * w];
+                        const uint8_t *sp = &s_src[y * 16];
+                        #pragma unroll
+                        for (int x = 0; x < 16; x++) sad += iabs((int)sp[x] - (int)rp[clampi(base_x + dx + x, 0, w - 1)]);
+                    }
+                    if (coarse_sub) sad <<= 1;
+                    did = 1;
+                }
+                if (did) {
+                    cost = sad + me_mv_cost(dx * 4, dy * 4, pmvx_q, pmvy_q, lam, zero_bias, prev_valid);
+                }
             }
         }
         s_cands[tid] = cost;
-        s_sub_t[tid] = ct; s_sub_b[tid] = cb;
-        s_sub_l[tid] = cl; s_sub_r[tid] = cr;
+        if (enable_split) {
+            s_sub_t[tid] = ct; s_sub_b[tid] = cb;
+            s_sub_l[tid] = cl; s_sub_r[tid] = cr;
+        }
         s_cand_dx[tid] = dx;
         s_cand_dy[tid] = dy;
     }
@@ -754,35 +923,49 @@ extern "C" __global__ void k_pframe_me(
 
     if (tid == 0) {
         int best = cost0, cdx = 0, cdy = 0;
-        int bt = sad0_t + smc0, cdx_t = 0, cdy_t = 0;
-        int bb = sad0_b + smc0, cdx_b = 0, cdy_b = 0;
-        int bl = sad0_l + smc0, cdx_l = 0, cdy_l = 0;
-        int br = sad0_r + smc0, cdx_r = 0, cdy_r = 0;
-        for (int i = 0; i < 64; i++) {
-            int dx = s_cand_dx[i], dy = s_cand_dy[i];
-            if (s_cands[i] < best) { best = s_cands[i]; cdx = dx; cdy = dy; }
-            if (s_sub_t[i] < bt) { bt = s_sub_t[i]; cdx_t = dx; cdy_t = dy; }
-            if (s_sub_b[i] < bb) { bb = s_sub_b[i]; cdx_b = dx; cdy_b = dy; }
-            if (s_sub_l[i] < bl) { bl = s_sub_l[i]; cdx_l = dx; cdy_l = dy; }
-            if (s_sub_r[i] < br) { br = s_sub_r[i]; cdx_r = dx; cdy_r = dy; }
+        if (enable_split) {
+            int bt = sad0_t + smc0, cdx_t = 0, cdy_t = 0;
+            int bb = sad0_b + smc0, cdx_b = 0, cdy_b = 0;
+            int bl = sad0_l + smc0, cdx_l = 0, cdy_l = 0;
+            int br = sad0_r + smc0, cdx_r = 0, cdy_r = 0;
+            for (int i = 0; i < 64; i++) {
+                int dx = s_cand_dx[i], dy = s_cand_dy[i];
+                if (s_cands[i] < best) { best = s_cands[i]; cdx = dx; cdy = dy; }
+                if (s_sub_t[i] < bt) { bt = s_sub_t[i]; cdx_t = dx; cdy_t = dy; }
+                if (s_sub_b[i] < bb) { bb = s_sub_b[i]; cdx_b = dx; cdy_b = dy; }
+                if (s_sub_l[i] < bl) { bl = s_sub_l[i]; cdx_l = dx; cdy_l = dy; }
+                if (s_sub_r[i] < br) { br = s_sub_r[i]; cdx_r = dx; cdy_r = dy; }
+            }
+            int wx_n = 0, wy_n = 0;
+            if (cdx < -16 || cdx > 15 || cdy < -16 || cdy > 15) {
+                wx_n = clampi(cdx, -29, 29);
+                wy_n = clampi(cdy, -29, 29);
+            }
+            s_win_x = wx_n;
+            s_win_y = wy_n;
+            s_sub_dx[0] = clampi(cdx_t, wx_n - 16, wx_n + 15); s_sub_dy[0] = clampi(cdy_t, wy_n - 16, wy_n + 15);
+            s_sub_dx[1] = clampi(cdx_b, wx_n - 16, wx_n + 15); s_sub_dy[1] = clampi(cdy_b, wy_n - 16, wy_n + 15);
+            s_sub_dx[2] = clampi(cdx_l, wx_n - 16, wx_n + 15); s_sub_dy[2] = clampi(cdy_l, wy_n - 16, wy_n + 15);
+            s_sub_dx[3] = clampi(cdx_r, wx_n - 16, wx_n + 15); s_sub_dy[3] = clampi(cdy_r, wy_n - 16, wy_n + 15);
+            int c16x8 = ((cdx_t != cdx_b || cdy_t != cdy_b) && (bt + bb + lam * 4 < best + 32));
+            int c8x16 = ((cdx_l != cdx_r || cdy_l != cdy_r) && (bl + br + lam * 4 < best + 32));
+            s_split_cand = (c16x8 || c8x16) ? 1 : 0;
+        } else {
+            for (int i = 0; i < 64; i++) {
+                if (s_cands[i] < best) { best = s_cands[i]; cdx = s_cand_dx[i]; cdy = s_cand_dy[i]; }
+            }
+            int wx_n = 0, wy_n = 0;
+            if (cdx < -16 || cdx > 15 || cdy < -16 || cdy > 15) {
+                wx_n = clampi(cdx, -29, 29);
+                wy_n = clampi(cdy, -29, 29);
+            }
+            s_win_x = wx_n;
+            s_win_y = wy_n;
+            s_split_cand = 0;
         }
         s_best_dx = cdx;
         s_best_dy = cdy;
         s_final_sad = best;
-        int wx_n = 0, wy_n = 0;
-        if (cdx < -16 || cdx > 15 || cdy < -16 || cdy > 15) {
-            wx_n = clampi(cdx, -29, 29);
-            wy_n = clampi(cdy, -29, 29);
-        }
-        s_win_x = wx_n;
-        s_win_y = wy_n;
-        s_sub_dx[0] = clampi(cdx_t, wx_n - 16, wx_n + 15); s_sub_dy[0] = clampi(cdy_t, wy_n - 16, wy_n + 15);
-        s_sub_dx[1] = clampi(cdx_b, wx_n - 16, wx_n + 15); s_sub_dy[1] = clampi(cdy_b, wy_n - 16, wy_n + 15);
-        s_sub_dx[2] = clampi(cdx_l, wx_n - 16, wx_n + 15); s_sub_dy[2] = clampi(cdy_l, wy_n - 16, wy_n + 15);
-        s_sub_dx[3] = clampi(cdx_r, wx_n - 16, wx_n + 15); s_sub_dy[3] = clampi(cdy_r, wy_n - 16, wy_n + 15);
-        int c16x8 = ((cdx_t != cdx_b || cdy_t != cdy_b) && (bt + bb + lam * 4 < best + 32));
-        int c8x16 = ((cdx_l != cdx_r || cdy_l != cdy_r) && (bl + br + lam * 4 < best + 32));
-        s_split_cand = (c16x8 || c8x16) ? 1 : 0;
     }
     __syncthreads();
 
@@ -791,36 +974,57 @@ extern "C" __global__ void k_pframe_me(
     int wx = s_win_x;
     int wy = s_win_y;
     if (wx != 0 || wy != 0) {
-        for (int idx = tid; idx < 54 * 54; idx += 64) {
-            int ry = idx / 54;
-            int rx = idx - ry * 54;
-            int gy = clampi(base_y + wy - 19 + ry, 0, h - 1);
-            int gx = clampi(base_x + wx - 19 + rx, 0, w - 1);
-            s_ref[idx] = ref_y[gy * w + gx];
+        if (fast_win) {
+            for (unsigned idx = (unsigned)tid; idx < 47u * 47u; idx += 64u) {
+                int ry = (int)(idx / 47u);
+                int rx = (int)(idx - (unsigned)ry * 47u);
+                int gy = clampi(base_y + wy - 16 + ry, 0, h - 1);
+                int gx = clampi(base_x + wx - 16 + rx, 0, w - 1);
+                s_ref[(ry + 3) * ME_SREF_W + (rx + 3)] = ref_y[gy * w + gx];
+            }
+        } else {
+            for (unsigned idx = (unsigned)tid; idx < 54u * 54u; idx += 64u) {
+                int ry = (int)(idx / 54u);
+                int rx = (int)(idx - (unsigned)ry * 54u);
+                int gy = clampi(base_y + wy - 19 + ry, 0, h - 1);
+                int gx = clampi(base_x + wx - 19 + rx, 0, w - 1);
+                s_ref[ry * ME_SREF_W + rx] = ref_y[gy * w + gx];
+            }
         }
         __syncthreads();
     }
 
-    // Fine stride-1 7x7 search in [-3, +3] around coarse best inside [wx-16, wx+15]
-    if (tid < 49) {
-        int iy = tid / 7;
-        int ix = tid - iy * 7;
-        int dx = clampi(cdx + (ix - 3), wx - 16, wx + 15);
-        int dy = clampi(cdy + (iy - 3), wy - 16, wy + 15);
+    // Fine stride-1 search: 7x7 (49) or 5x5 (25 in 1 warp)
+    int fine_cnt = (fine_mode < 2) ? 25 : 49;
+    if (tid < fine_cnt) {
+        int side = (fine_mode < 2) ? 5 : 7;
+        int rad  = (fine_mode < 2) ? 2 : 3;
+        int iy = tid / side;
+        int ix = tid - iy * side;
+        int dx = clampi(cdx + (ix - rad), wx - 16, wx + 15);
+        int dy = clampi(cdy + (iy - rad), wy - 16, wy + 15);
         int cost;
         if (dx == 0 && dy == 0) {
             cost = cost0;
         } else {
             int rx0 = 19 + (dx - wx);
             int ry0 = 19 + (dy - wy);
-            int sad = 0;
-            for (int y = 0; y < 16; y++) {
-                const uint8_t *rp = &s_ref[(ry0 + y) * 54 + rx0];
-                const uint8_t *sp = &s_src[y * 16];
+            int sh_bits = (rx0 & 3) * 8;
+            const uint32_t *rp_base = &s_ref_u.u32[ry0 * ME_SREF_W4 + (rx0 >> 2)];
+            unsigned usad = 0;
+            if (fine_mode == 0) {
                 #pragma unroll
-                for (int x = 0; x < 16; x++) sad += iabs((int)sp[x] - (int)rp[x]);
+                for (int y = 0; y < 16; y += 2) {
+                    usad = sad_row16_u32(&s_src_u.u32[y * 4], &rp_base[y * ME_SREF_W4], sh_bits, usad);
+                }
+                usad <<= 1;
+            } else {
+                #pragma unroll
+                for (int y = 0; y < 16; y++) {
+                    usad = sad_row16_u32(&s_src_u.u32[y * 4], &rp_base[y * ME_SREF_W4], sh_bits, usad);
+                }
             }
-            cost = sad + me_mv_cost(dx * 4, dy * 4, pmvx_q, pmvy_q, lam, zero_bias, prev_valid);
+            cost = (int)usad + me_mv_cost(dx * 4, dy * 4, pmvx_q, pmvy_q, lam, zero_bias, prev_valid);
         }
         s_cands[tid] = cost;
         s_cand_dx[tid] = dx;
@@ -833,7 +1037,7 @@ extern "C" __global__ void k_pframe_me(
     if (tid == 0) {
         int f_sad = s_final_sad;
         int f_dx = cdx, f_dy = cdy;
-        for (int i = 0; i < 49; i++) {
+        for (int i = 0; i < fine_cnt; i++) {
             if (s_cands[i] < f_sad) {
                 f_sad = s_cands[i];
                 f_dx = s_cand_dx[i];
@@ -853,11 +1057,15 @@ extern "C" __global__ void k_pframe_me(
     int int_dy = s_best_dy;
 
     // 4. Optional 6-tap Half-Pel + Quarter-Pel refinement for 16x16
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int need_satd16 = (enable_split || enable_p_intra);
+    int mv16_cost = me_mv_cost(qpx, qpy, pmvx_q, pmvy_q, lam, zero_bias, prev_valid);
+    int int_sad_raw = s_final_sad - mv16_cost;
+    if (int_sad_raw > 0 && (enable_halfpel || need_satd16)) {
     const int T = 18;
     int rx0 = 19 + (int_dx - wx);
     int ry0 = 19 + (int_dy - wy);
-    int lane = tid & 31;
-    int wid = tid >> 5;
     if (enable_halfpel) {
         for (int idx = tid; idx < 23 * T; idx += 64) {
             int row = idx / T;
@@ -872,9 +1080,9 @@ extern "C" __global__ void k_pframe_me(
             int rx = (rx0 - 1) + ix;
             int ry = (ry0 - 1) + iy;
             s_hp_b[idx] = (uint8_t)clampi(((int)s_h6[(iy + 2) * T + ix] + 16) >> 5, 0, 255);
-            int hv = (int)s_ref[(ry - 2) * 54 + rx] - 5 * (int)s_ref[(ry - 1) * 54 + rx]
-                   + 20 * (int)s_ref[ry * 54 + rx] + 20 * (int)s_ref[(ry + 1) * 54 + rx]
-                   - 5 * (int)s_ref[(ry + 2) * 54 + rx] + (int)s_ref[(ry + 3) * 54 + rx];
+            int hv = (int)s_ref[(ry - 2) * ME_SREF_W + rx] - 5 * (int)s_ref[(ry - 1) * ME_SREF_W + rx]
+                   + 20 * (int)s_ref[ry * ME_SREF_W + rx] + 20 * (int)s_ref[(ry + 1) * ME_SREF_W + rx]
+                   - 5 * (int)s_ref[(ry + 2) * ME_SREF_W + rx] + (int)s_ref[(ry + 3) * ME_SREF_W + rx];
             s_hp_h[idx] = (uint8_t)clampi((hv + 16) >> 5, 0, 255);
             int jv = (int)s_h6[iy * T + ix] - 5 * (int)s_h6[(iy + 1) * T + ix]
                    + 20 * (int)s_h6[(iy + 2) * T + ix] + 20 * (int)s_h6[(iy + 3) * T + ix]
@@ -940,15 +1148,16 @@ extern "C" __global__ void k_pframe_me(
         qpx = s_best_dx; qpy = s_best_dy;
 
         // 4b. Quarter-pel refinement for 16x16
-        {
-            const uint8_t *gp = &s_ref[(ry0 - 1) * 54 + (rx0 - 1)];
+        if (qpel_mode > 0) {
+            const uint8_t *gp = &s_ref[(ry0 - 1) * ME_SREF_W + (rx0 - 1)];
             int rel_x = qpx - int_dx * 4;
             int rel_y = qpy - int_dy * 4;
             int qacc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            static const int8_t qx_tbl[8] = { -1,  0,  1, -1,  1, -1,  0,  1 };
-            static const int8_t qy_tbl[8] = { -1, -1, -1,  0,  0,  1,  1,  1 };
+            static const int8_t qx_tbl[8] = { -1,  1,  0,  0, -1,  1, -1,  1 };
+            static const int8_t qy_tbl[8] = {  0,  0, -1,  1, -1, -1,  1,  1 };
+            int qcnt = (qpel_mode == 2) ? 8 : 4;
             #pragma unroll
-            for (int c = 0; c < 8; c++) {
+            for (int c = 0; c < 4; c++) {
                 int cx = rel_x + (int)qx_tbl[c];
                 int cy = rel_y + (int)qy_tbl[c];
                 int ox = cx >> 2, fx = cx & 3;
@@ -960,8 +1169,22 @@ extern "C" __global__ void k_pframe_me(
                     qacc[c] += iabs((int)s_src[p] - qv);
                 }
             }
-            #pragma unroll
-            for (int c = 0; c < 8; c++) {
+            if (qpel_mode == 2) {
+                #pragma unroll
+                for (int c = 4; c < 8; c++) {
+                    int cx = rel_x + (int)qx_tbl[c];
+                    int cy = rel_y + (int)qy_tbl[c];
+                    int ox = cx >> 2, fx = cx & 3;
+                    int oy = cy >> 2, fy = cy & 3;
+                    #pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        int p = tid * 4 + k;
+                        int qv = me_qpel_pix(gp, s_hp_b, s_hp_h, s_hp_j, T, p & 15, p >> 4, ox, oy, fx, fy);
+                        qacc[c] += iabs((int)s_src[p] - qv);
+                    }
+                }
+            }
+            for (int c = 0; c < qcnt; c++) {
                 int v = qacc[c];
                 v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
                 v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
@@ -975,7 +1198,7 @@ extern "C" __global__ void k_pframe_me(
             if (tid == 0) {
                 int best_s = s_final_sad;
                 int bqx = qpx, bqy = qpy;
-                for (int c = 0; c < 8; c++) {
+                for (int c = 0; c < qcnt; c++) {
                     int cand_qpx = qpx + (int)qx_tbl[c];
                     int cand_qpy = qpy + (int)qy_tbl[c];
                     int rqx = cand_qpx - wx * 4;
@@ -996,15 +1219,15 @@ extern "C" __global__ void k_pframe_me(
     }
 
     int best_16_cost = s_final_sad;
-    int mv16_cost = me_mv_cost(qpx, qpy, pmvx_q, pmvy_q, lam, zero_bias, prev_valid);
-    {
+    mv16_cost = me_mv_cost(qpx, qpy, pmvx_q, pmvy_q, lam, zero_bias, prev_valid);
+    if (need_satd16) {
         int blk_satd = 0;
         if (tid < 16) {
             int bx = (tid & 3) * 4;
             int by = (tid >> 2) * 4;
             int16_t *r16 = &s_h6[tid * 16];
             if (enable_halfpel && ((qpx & 3) != 0 || (qpy & 3) != 0)) {
-                const uint8_t *gp = &s_ref[(ry0 - 1) * 54 + (rx0 - 1)];
+                const uint8_t *gp = &s_ref[(ry0 - 1) * ME_SREF_W + (rx0 - 1)];
                 int rel_x = qpx - int_dx * 4;
                 int rel_y = qpy - int_dy * 4;
                 int ox = rel_x >> 2, fx = rel_x & 3;
@@ -1023,7 +1246,7 @@ extern "C" __global__ void k_pframe_me(
                 #pragma unroll
                 for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) {
                     r16[r * 4 + c] = (int16_t)((int)s_src[(by + r) * 16 + (bx + c)]
-                                   - (int)s_ref[(iy0 + by + r) * 54 + (ix0 + bx + c)]);
+                                   - (int)s_ref[(iy0 + by + r) * ME_SREF_W + (ix0 + bx + c)]);
                 }
             }
             blk_satd = satd4x4(r16);
@@ -1039,11 +1262,18 @@ extern "C" __global__ void k_pframe_me(
             s_mv0x = qpx; s_mv0y = qpy;
             s_mv1x = qpx; s_mv1y = qpy;
         }
+    } else if (tid == 0) {
+        s_satd16 = 0;
+        s_inter_satd = 0;
+        s_part_mode = 0;
+        s_mv0x = qpx; s_mv0y = qpy;
+        s_mv1x = qpx; s_mv1y = qpy;
     }
     __syncthreads();
 
     // 4c. P_16x8 and P_8x16 sub-MB partitioning when 16x16 residual is worth splitting
-    int split_thresh = (lam * 40 > 640) ? (lam * 40) : 640;
+    if (enable_split) {
+    int split_thresh = slow_rdo ? ((lam * 28 > 448) ? (lam * 28) : 448) : ((lam * 40 > 640) ? (lam * 40) : 640);
     if ((s_split_cand && s_satd16 > 240) || (s_satd16 > split_thresh)) {
         for (int mode = 1; mode <= 2; mode++) {
             int pbase = (mode == 1) ? 0 : 2;
@@ -1064,20 +1294,25 @@ extern "C" __global__ void k_pframe_me(
                 }
                 int y0 = (mode == 1 && is_p1) ? 8 : 0;
                 int x0 = (mode == 2 && is_p1) ? 8 : 0;
-                int ph = (mode == 1) ? 8 : 16;
                 int pw = (mode == 1) ? 16 : 8;
                 int rx_p = 19 + (dx - wx) + x0;
                 int ry_p = 19 + (dy - wy) + y0;
-                for (int r = 0; r < ph; r++) {
-                    const uint8_t *rp = &s_ref[(ry_p + r) * 54 + rx_p];
-                    const uint8_t *sp = &s_src[(y0 + r) * 16 + x0];
+                int sh_bits = (rx_p & 3) * 8;
+                const uint32_t *rp_base = &s_ref_u.u32[ry_p * ME_SREF_W4 + (rx_p >> 2)];
+                const uint32_t *sp_base = &s_src_u.u32[y0 * 4 + (x0 >> 2)];
+                unsigned usad = 0;
+                if (pw == 16) {
                     #pragma unroll
-                    for (int c = 0; c < 8; c++) sad += iabs((int)sp[c] - (int)rp[c]);
-                    if (pw == 16) {
-                        #pragma unroll
-                        for (int c = 8; c < 16; c++) sad += iabs((int)sp[c] - (int)rp[c]);
+                    for (int r = 0; r < 8; r++) {
+                        usad = sad_row16_u32(&sp_base[r * 4], &rp_base[r * ME_SREF_W4], sh_bits, usad);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < 16; r++) {
+                        usad = sad_row8_u32(&sp_base[r * 4], &rp_base[r * ME_SREF_W4], sh_bits, usad);
                     }
                 }
+                sad = (int)usad;
                 if (is_p1 == 0) {
                     my_c = sad + me_split_mv0_cost(dx * 4, dy * 4, pmvx_q, pmvy_q, lam, prev_valid);
                 }
@@ -1166,9 +1401,9 @@ extern "C" __global__ void k_pframe_me(
                         int rx = (hrx0 - 1) + ix;
                         int ry = (hry0 - 1) + iy;
                         s_hp_b[idx] = (uint8_t)clampi(((int)s_h6[(iy + 2) * Tp + ix] + 16) >> 5, 0, 255);
-                        int hv = (int)s_ref[(ry - 2) * 54 + rx] - 5 * (int)s_ref[(ry - 1) * 54 + rx]
-                               + 20 * (int)s_ref[ry * 54 + rx] + 20 * (int)s_ref[(ry + 1) * 54 + rx]
-                               - 5 * (int)s_ref[(ry + 2) * 54 + rx] + (int)s_ref[(ry + 3) * 54 + rx];
+                        int hv = (int)s_ref[(ry - 2) * ME_SREF_W + rx] - 5 * (int)s_ref[(ry - 1) * ME_SREF_W + rx]
+                               + 20 * (int)s_ref[ry * ME_SREF_W + rx] + 20 * (int)s_ref[(ry + 1) * ME_SREF_W + rx]
+                               - 5 * (int)s_ref[(ry + 2) * ME_SREF_W + rx] + (int)s_ref[(ry + 3) * ME_SREF_W + rx];
                         s_hp_h[idx] = (uint8_t)clampi((hv + 16) >> 5, 0, 255);
                         int jv = (int)s_h6[iy * Tp + ix] - 5 * (int)s_h6[(iy + 1) * Tp + ix]
                                + 20 * (int)s_h6[(iy + 2) * Tp + ix] + 20 * (int)s_h6[(iy + 3) * Tp + ix]
@@ -1196,7 +1431,7 @@ extern "C" __global__ void k_pframe_me(
                         acc[5] += iabs(sv - (int)s_hp_j[idx01]);
                         acc[6] += iabs(sv - (int)s_hp_h[idx11]);
                         acc[7] += iabs(sv - (int)s_hp_j[idx11]);
-                        acc[8] += iabs(sv - (int)s_ref[(hry0 + ly) * 54 + (hrx0 + lx)]);
+                        acc[8] += iabs(sv - (int)s_ref[(hry0 + ly) * ME_SREF_W + (hrx0 + lx)]);
                     }
                     #pragma unroll
                     for (int c = 0; c < 9; c++) {
@@ -1235,51 +1470,57 @@ extern "C" __global__ void k_pframe_me(
                     __syncthreads();
 
                     int h_qpx = s_best_dx, h_qpy = s_best_dy;
-                    const uint8_t *gp = &s_ref[(hry0 - 1) * 54 + (hrx0 - 1)];
-                    int rel_x = h_qpx - hdx * 4;
-                    int rel_y = h_qpy - hdy * 4;
-                    static const int8_t qx_tbl[8] = { -1,  0,  1, -1,  1, -1,  0,  1 };
-                    static const int8_t qy_tbl[8] = { -1, -1, -1,  0,  0,  1,  1,  1 };
-                    for (int c = 0; c < 8; c++) {
-                        int cx = rel_x + (int)qx_tbl[c];
-                        int cy = rel_y + (int)qy_tbl[c];
-                        int ox = cx >> 2, fx = cx & 3;
-                        int oy = cy >> 2, fy = cy & 3;
-                        int v = 0;
-                        #pragma unroll
-                        for (int k = 0; k < 2; k++) {
-                            int p = tid * 2 + k;
-                            int lx = (pw == 16) ? (p & 15) : (p & 7);
-                            int ly = (pw == 16) ? (p >> 4) : (p >> 3);
-                            int qv = me_qpel_pix(gp, s_hp_b, s_hp_h, s_hp_j, Tp, lx, ly, ox, oy, fx, fy);
-                            v += iabs((int)s_src[(y_off + ly) * 16 + (x_off + lx)] - qv);
-                        }
-                        v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
-                        v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
-                        v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
-                        v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
-                        v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
-                        if (lane == 0) s_cands[18 + wid * 8 + c] = v;
-                    }
-                    __syncthreads();
-
-                    if (tid == 0) {
-                        int best_s = s_sub_l[2 + half];
-                        int bqx = h_qpx, bqy = h_qpy;
-                        int mv0x_q = s_mv0x, mv0y_q = s_mv0y;
-                        for (int c = 0; c < 8; c++) {
-                            int cand_qpx = h_qpx + (int)qx_tbl[c];
-                            int cand_qpy = h_qpy + (int)qy_tbl[c];
-                            int rqx = cand_qpx - wx * 4, rqy = cand_qpy - wy * 4;
-                            if (rqx >= -64 && rqx <= 60 && rqy >= -64 && rqy <= 60) {
-                                int mvc = half ? me_split_mv1_cost(cand_qpx, cand_qpy, mv0x_q, mv0y_q, pmvx_q, pmvy_q, lam, prev_valid)
-                                               : me_split_mv0_cost(cand_qpx, cand_qpy, pmvx_q, pmvy_q, lam, prev_valid);
-                                int sad = s_cands[18 + c] + s_cands[26 + c] + mvc;
-                                if (sad < best_s) { best_s = sad; bqx = cand_qpx; bqy = cand_qpy; }
+                    if (qpel_mode > 0) {
+                        const uint8_t *gp = &s_ref[(hry0 - 1) * ME_SREF_W + (hrx0 - 1)];
+                        int rel_x = h_qpx - hdx * 4;
+                        int rel_y = h_qpy - hdy * 4;
+                        static const int8_t qx_tbl[8] = { -1,  1,  0,  0, -1,  1, -1,  1 };
+                        static const int8_t qy_tbl[8] = {  0,  0, -1,  1, -1, -1,  1,  1 };
+                        int qcnt = (qpel_mode == 2) ? 8 : 4;
+                        for (int c = 0; c < qcnt; c++) {
+                            int cx = rel_x + (int)qx_tbl[c];
+                            int cy = rel_y + (int)qy_tbl[c];
+                            int ox = cx >> 2, fx = cx & 3;
+                            int oy = cy >> 2, fy = cy & 3;
+                            int v = 0;
+                            #pragma unroll
+                            for (int k = 0; k < 2; k++) {
+                                int p = tid * 2 + k;
+                                int lx = (pw == 16) ? (p & 15) : (p & 7);
+                                int ly = (pw == 16) ? (p >> 4) : (p >> 3);
+                                int qv = me_qpel_pix(gp, s_hp_b, s_hp_h, s_hp_j, Tp, lx, ly, ox, oy, fx, fy);
+                                v += iabs((int)s_src[(y_off + ly) * 16 + (x_off + lx)] - qv);
                             }
+                            v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+                            v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+                            v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+                            v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+                            v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+                            if (lane == 0) s_cands[18 + wid * 8 + c] = v;
                         }
-                        if (half == 0) { s_mv0x = bqx; s_mv0y = bqy; s_split_cost[0] = best_s; }
-                        else { s_mv1x = bqx; s_mv1y = bqy; s_split_cost[1] = best_s; }
+                        __syncthreads();
+
+                        if (tid == 0) {
+                            int best_s = s_sub_l[2 + half];
+                            int bqx = h_qpx, bqy = h_qpy;
+                            int mv0x_q = s_mv0x, mv0y_q = s_mv0y;
+                            for (int c = 0; c < qcnt; c++) {
+                                int cand_qpx = h_qpx + (int)qx_tbl[c];
+                                int cand_qpy = h_qpy + (int)qy_tbl[c];
+                                int rqx = cand_qpx - wx * 4, rqy = cand_qpy - wy * 4;
+                                if (rqx >= -64 && rqx <= 60 && rqy >= -64 && rqy <= 60) {
+                                    int mvc = half ? me_split_mv1_cost(cand_qpx, cand_qpy, mv0x_q, mv0y_q, pmvx_q, pmvy_q, lam, prev_valid)
+                                                   : me_split_mv0_cost(cand_qpx, cand_qpy, pmvx_q, pmvy_q, lam, prev_valid);
+                                    int sad = s_cands[18 + c] + s_cands[26 + c] + mvc;
+                                    if (sad < best_s) { best_s = sad; bqx = cand_qpx; bqy = cand_qpy; }
+                                }
+                            }
+                            if (half == 0) { s_mv0x = bqx; s_mv0y = bqy; s_split_cost[0] = best_s; }
+                            else { s_mv1x = bqx; s_mv1y = bqy; s_split_cost[1] = best_s; }
+                        }
+                    } else if (tid == 0) {
+                        if (half == 0) { s_mv0x = h_qpx; s_mv0y = h_qpy; s_split_cost[0] = s_sub_l[2 + half]; }
+                        else { s_mv1x = h_qpx; s_mv1y = h_qpy; s_split_cost[1] = s_sub_l[2 + half]; }
                     }
                     __syncthreads();
                 }
@@ -1340,13 +1581,32 @@ extern "C" __global__ void k_pframe_me(
             }
         }
     }
+    }
+    } else {
+        if (tid == 0) {
+            s_satd16 = 0;
+            s_inter_satd = 0;
+            s_part_mode = 0;
+            s_mv0x = qpx; s_mv0y = qpy;
+            s_mv1x = qpx; s_mv1y = qpy;
+        }
+    }
+    __syncthreads();
 
     int part_mode = s_part_mode;
     int out_mv0x = s_mv0x, out_mv0y = s_mv0y;
     int out_mv1x = s_mv1x, out_mv1y = s_mv1y;
+    int inter_mv_cost = part_mode
+        ? (me_split_mv0_cost(out_mv0x, out_mv0y, pmvx_q, pmvy_q, lam, prev_valid)
+           + me_split_mv1_cost(out_mv1x, out_mv1y, out_mv0x, out_mv0y, pmvx_q, pmvy_q, lam, prev_valid)
+           + lam * 10)
+        : mv16_cost;
+    int inter_cost = s_inter_satd + inter_mv_cost;
+    int p_intra_bias = slow_rdo ? (14 * lam + 64) : (16 * lam + 96);
+    int need_p_intra = (enable_p_intra && inter_cost > p_intra_bias);
 
     // 5. Intra-in-P decision using 2-warp parallel 4x4 Hadamard SATD (DC in warp 0, V + H in warp 1)
-    if (enable_p_intra) {
+    if (need_p_intra) {
         int satd_a = 0, satd_b = 0;
         if (lane < 16) {
             int bx = (lane & 3) * 4;
@@ -1395,17 +1655,11 @@ extern "C" __global__ void k_pframe_me(
     if (tid == 0) {
         int f_sad = s_final_sad < 0 ? 0 : s_final_sad;
         uint8_t pick_intra = 0;
-        if (enable_p_intra) {
-            int inter_mv_cost = part_mode
-                ? (me_split_mv0_cost(out_mv0x, out_mv0y, pmvx_q, pmvy_q, lam, prev_valid)
-                   + me_split_mv1_cost(out_mv1x, out_mv1y, out_mv0x, out_mv0y, pmvx_q, pmvy_q, lam, prev_valid)
-                   + lam * 10)
-                : mv16_cost;
-            int inter_cost = s_inter_satd + inter_mv_cost;
+        if (need_p_intra) {
             int intra_satd = s_cands[1];
             if (mb_y > 0 && s_cands[2] < intra_satd) intra_satd = s_cands[2];
             if (mb_x > 0 && s_cands[3] < intra_satd) intra_satd = s_cands[3];
-            if ((intra_satd + 16 * lam + 96) < inter_cost) pick_intra = 1;
+            if ((intra_satd + p_intra_bias) < inter_cost) pick_intra = 1;
         }
         meta[mb_idx].is_intra = pick_intra;
         meta[mb_idx].mvx = pick_intra ? 0 : (int16_t)out_mv0x;
@@ -1418,6 +1672,8 @@ extern "C" __global__ void k_pframe_me(
         atomicAdd(&scalar_out[1], (uint32_t)f_sad);
         if (pick_intra) atomicAdd(&scalar_out[2], 1u);
     }
+#undef s_ref
+#undef s_src
 }
 
 /* Adaptive quantization (warp-wide, all 32 lanes must call). Returns the MB's luma QP:
@@ -1430,9 +1686,16 @@ __device__ __forceinline__ int aq_mb_qp(
 ) {
     int r = tid >> 1;
     const uint8_t *p = &src_y[(mb_y * 16 + r) * w + mb_x * 16 + (tid & 1) * 8];
-    int s = 0, ss = 0;
+    uint32_t w0 = *(const uint32_t *)p;
+    uint32_t w1 = *(const uint32_t *)(p + 4);
+    int s = (int)(sad4_acc(w0, 0u, 0u) + sad4_acc(w1, 0u, 0u));
+    int ss = 0;
     #pragma unroll
-    for (int i = 0; i < 8; i++) { int v = (int)p[i]; s += v; ss += v * v; }
+    for (int sh = 0; sh < 32; sh += 8) {
+        int a = (int)((w0 >> sh) & 0xFFu);
+        int b = (int)((w1 >> sh) & 0xFFu);
+        ss += a * a + b * b;
+    }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         s  += __shfl_xor_sync(0xFFFFFFFFu, s, off);
@@ -1497,12 +1760,16 @@ extern "C" __global__ void k_pframe_encode_mb(
         0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15
     };
 
+    int no_aq = (qp >> 8) & 1;
+    qp &= 0xFF;
     int mv0x = (int)meta[mb_idx].mvx;
     int mv0y = (int)meta[mb_idx].mvy;
     int mv1x = (int)meta[mb_idx].mv1x;
     int mv1y = (int)meta[mb_idx].mv1y;
     int part = (int)meta[mb_idx].mb_mode;
-    qp = aq_mb_qp(src_y, w, mb_x, mb_y, tid, qp, nz_count);
+    if (!no_aq) {
+        qp = aq_mb_qp(src_y, w, mb_x, mb_y, tid, qp, nz_count);
+    }
     if (tid == 0) meta[mb_idx].qp = (uint8_t)qp;
     int qpc = c_chroma_qp[clampi(qp, 0, 51)];
 
@@ -1552,17 +1819,24 @@ extern "C" __global__ void k_pframe_encode_mb(
         }
 
         if (tid < 16 && (part == 0 || in_p1 == pass)) {
+            int in_bounds = fast_int && (ix_mb >= 0 && ix_mb + 16 <= w && iy_mb >= 0 && iy_mb + 16 <= h);
             #pragma unroll
             for (int r = 0; r < 4; r++) {
                 int dy = by + r;
-                int ry_i = clampi(iy_mb + dy, 0, h - 1);
-                #pragma unroll
-                for (int c = 0; c < 4; c++) {
-                    int dx = bx + c;
-                    int p = fast_int
-                        ? (int)ref_y[ry_i * w + clampi(ix_mb + dx, 0, w - 1)]
-                        : mc_luma_shared_fast(s_luma_ref, s_luma_h6, dx, dy, fx, fy);
-                    s_pred[tid][r * 4 + c] = (uint8_t)p;
+                if (in_bounds) {
+                    const uint8_t *rp = &ref_y[(iy_mb + dy) * w + (ix_mb + bx)];
+                    #pragma unroll
+                    for (int c = 0; c < 4; c++) s_pred[tid][r * 4 + c] = rp[c];
+                } else {
+                    int ry_i = clampi(iy_mb + dy, 0, h - 1);
+                    #pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        int dx = bx + c;
+                        int p = fast_int
+                            ? (int)ref_y[ry_i * w + clampi(ix_mb + dx, 0, w - 1)]
+                            : mc_luma_shared_fast(s_luma_ref, s_luma_h6, dx, dy, fx, fy);
+                        s_pred[tid][r * 4 + c] = (uint8_t)p;
+                    }
                 }
             }
         }
@@ -1573,11 +1847,11 @@ extern "C" __global__ void k_pframe_encode_mb(
         int res[16];
         #pragma unroll
         for (int r = 0; r < 4; r++) {
-            int sy = gy + r;
-            #pragma unroll
-            for (int c = 0; c < 4; c++) {
-                res[r * 4 + c] = (int)src_y[sy * w + (gx + c)] - (int)s_pred[tid][r * 4 + c];
-            }
+            uint32_t s4 = *(const uint32_t *)&src_y[(gy + r) * w + gx];
+            res[r * 4 + 0] = (int)(s4 & 0xFFu) - (int)s_pred[tid][r * 4 + 0];
+            res[r * 4 + 1] = (int)((s4 >> 8) & 0xFFu) - (int)s_pred[tid][r * 4 + 1];
+            res[r * 4 + 2] = (int)((s4 >> 16) & 0xFFu) - (int)s_pred[tid][r * 4 + 2];
+            res[r * 4 + 3] = (int)(s4 >> 24) - (int)s_pred[tid][r * 4 + 3];
         }
         forward_dct4x4(res);
 
@@ -1613,7 +1887,7 @@ extern "C" __global__ void k_pframe_encode_mb(
                 for (int k = 0; k < 16; k++) dq[k] = 0;
             }
         }
-        inverse_dct4x4_add_clip(dq, s_pred[tid], &recon_y[gy * w + gx], w);
+        inverse_dct4x4_add_clip_u32(dq, s_pred[tid], &recon_y[gy * w + gx], w);
     } else if (tid < 24) {
         int ix, fx, iy, fy;
         int c_p1 = (part == 1) ? (b >= 2) : ((part == 2) ? (b & 1) : 0);
@@ -1720,7 +1994,7 @@ extern "C" __global__ void k_pframe_encode_mb(
     if (tid >= 16 && tid < 24) {
         dq[0] = s_chroma_dc[is_cr * 4 + b];
         uint8_t *dst_c = is_cr ? recon_v : recon_u;
-        inverse_dct4x4_add_clip(dq, s_pred[tid], &dst_c[cgy * cw + cgx], cw);
+        inverse_dct4x4_add_clip_u32(dq, s_pred[tid], &dst_c[cgy * cw + cgx], cw);
     }
 
     uint32_t ballot24 = __ballot_sync(0xFFFFFFFFu, (tid < 24) && has_nz);

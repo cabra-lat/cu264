@@ -26,6 +26,20 @@ int cu264_probe(char *device_name, int max_len);
 
 /* ─────────────────────────────── Encoder API ─────────────────────────────── */
 
+typedef enum {
+    CU264_PRESET_MEDIUM    = 0, /* Balanced default (60+ FPS @ 720p, full QPel + 16x8/8x16 + Deblock + P-Intra) */
+    CU264_PRESET_ULTRAFAST = 1, /* Maximum throughput (60+ FPS up to 1080p; fast diamond ME, integer only) */
+    CU264_PRESET_SUPERFAST = 2, /* Very fast (2:1 subsampled ME, 5x5 fine, deblock ON, integer only) */
+    CU264_PRESET_VERYFAST  = 3, /* Fast (2:1 coarse + 7x7 fine + half-pel, deblock + P-Intra) */
+    CU264_PRESET_FASTER    = 4, /* Faster (2:1 coarse + 7x7 + half-pel + 4-pt QPel + splits + deblock + P-Intra) */
+    CU264_PRESET_FAST      = 5, /* High-quality fast (full coarse/fine + 4-pt QPel + splits + deblock + P-Intra) */
+    CU264_PRESET_SLOW      = 6  /* Maximum Constrained Baseline RDO quality */
+} Cu264Preset;
+
+typedef enum {
+    CU264_PROFILE_BASELINE = 0  /* H.264 Constrained Baseline (profile_idc=66, CAVLC) */
+} Cu264Profile;
+
 typedef struct {
     int width;
     int height;
@@ -35,6 +49,8 @@ typedef struct {
     int enable_deblock; /* 1 = ITU-T in-loop deblocking ON (default), 0 = OFF */
     int enable_halfpel; /* 1 = 6-tap Wiener half-pel ME + quarter-pel MC ON (default), 0 = integer only */
     int enable_p_intra; /* 1 = Intra I_16x16 MB fallback inside P-frames ON (default), 0 = OFF */
+    int preset;         /* Cu264Preset (default: CU264_PRESET_MEDIUM = 0) */
+    int profile;        /* Cu264Profile (default: CU264_PROFILE_BASELINE = 0) */
 } Cu264EncConfig;
 
 typedef struct {
@@ -49,6 +65,19 @@ typedef struct {
 
 /** Return a default-initialized encoder configuration for (width x height @ fps). */
 void cu264_enc_config_default(Cu264EncConfig *cfg, int width, int height, int fps, int bitrate_kbps);
+
+/**
+ * Apply an x264-style speed/quality preset ("ultrafast", "superfast", "veryfast",
+ * "faster", "fast", "medium", "slow") to an initialized Cu264EncConfig.
+ * Returns 0 on success, -1 if preset_name is unknown.
+ */
+int cu264_enc_config_preset(Cu264EncConfig *cfg, const char *preset_name);
+
+/**
+ * Validate/apply an H.264 profile ("baseline", "constrained_baseline").
+ * Returns 0 on success, -1 if unsupported.
+ */
+int cu264_enc_config_profile(Cu264EncConfig *cfg, const char *profile_name);
 
 /** Create an encoder context. Returns NULL on failure. */
 void *cu264_enc_create(const Cu264EncConfig *cfg);

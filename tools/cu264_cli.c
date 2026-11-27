@@ -14,9 +14,12 @@ static void usage(const char *prog) {
     fprintf(stderr,
         "Usage:\n"
         "  %s probe\n"
-        "  %s encode -i in.nv12 -o out.h264 -w W -h H [--fps 30] [--bitrate 4500] [--no-deblock] [--no-halfpel] [--no-p-intra]\n"
+        "  %s encode -i in.nv12 -o out.h264 -w W -h H [--fps 30] [--bitrate 4500]\n"
+        "            [--preset medium] [--profile baseline] [--no-deblock] [--no-halfpel] [--no-p-intra]\n"
         "  %s decode -i in.h264 -o out.yuv [--nv12]\n"
-        "  %s bench [-w 1280] [-h 720] [-n 120]\n",
+        "  %s bench [-w 1280] [-h 720] [-n 120] [--preset medium] [--profile baseline]\n"
+        "\nPresets:  ultrafast, superfast, veryfast, faster, fast, medium (default), slow\n"
+        "Profiles: baseline (Constrained Baseline, default)\n",
         prog, prog, prog, prog);
 }
 
@@ -33,7 +36,8 @@ static int cmd_probe(void) {
 
 static int cmd_encode(int argc, char **argv) {
     const char *in_path = NULL, *out_path = NULL;
-    int w = 0, h = 0, fps = 30, br = 4500, deb = 1, hp = 1, pintra = 1;
+    const char *preset_name = "medium", *profile_name = "baseline";
+    int w = 0, h = 0, fps = 30, br = 4500, no_deb = 0, no_hp = 0, no_pi = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-i") && i + 1 < argc) in_path = argv[++i];
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out_path = argv[++i];
@@ -41,21 +45,32 @@ static int cmd_encode(int argc, char **argv) {
         else if (!strcmp(argv[i], "-h") && i + 1 < argc) h = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bitrate") && i + 1 < argc) br = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--no-deblock")) deb = 0;
-        else if (!strcmp(argv[i], "--no-halfpel")) hp = 0;
-        else if (!strcmp(argv[i], "--no-p-intra")) pintra = 0;
+        else if (!strcmp(argv[i], "--preset") && i + 1 < argc) preset_name = argv[++i];
+        else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile_name = argv[++i];
+        else if (!strcmp(argv[i], "--no-deblock")) no_deb = 1;
+        else if (!strcmp(argv[i], "--no-halfpel")) no_hp = 1;
+        else if (!strcmp(argv[i], "--no-p-intra")) no_pi = 1;
     }
     if (!in_path || !out_path || w <= 0 || h <= 0) { usage(argv[0]); return 1; }
+
+    Cu264EncConfig cfg;
+    cu264_enc_config_default(&cfg, w, h, fps, br);
+    if (cu264_enc_config_preset(&cfg, preset_name) != 0) {
+        fprintf(stderr, "Unknown --preset '%s' (supported: ultrafast, superfast, veryfast, faster, fast, medium, slow)\n", preset_name);
+        return 1;
+    }
+    if (cu264_enc_config_profile(&cfg, profile_name) != 0) {
+        fprintf(stderr, "Unsupported --profile '%s' (cu264 supports H.264 Constrained Baseline: 'baseline')\n", profile_name);
+        return 1;
+    }
+    if (no_deb) cfg.enable_deblock = 0;
+    if (no_hp)  cfg.enable_halfpel = 0;
+    if (no_pi)  cfg.enable_p_intra = 0;
 
     FILE *fi = fopen(in_path, "rb");
     FILE *fo = fopen(out_path, "wb");
     if (!fi || !fo) { perror("fopen"); return 1; }
 
-    Cu264EncConfig cfg;
-    cu264_enc_config_default(&cfg, w, h, fps, br);
-    cfg.enable_deblock = deb;
-    cfg.enable_halfpel = hp;
-    cfg.enable_p_intra = pintra;
     void *enc = cu264_enc_create(&cfg);
     if (!enc) { fprintf(stderr, "cu264_enc_create failed\n"); return 1; }
 
@@ -80,11 +95,11 @@ static int cmd_encode(int argc, char **argv) {
         fno++;
     }
 
-    printf("Encoded %d frames (%dx%d@%d, %s/%s/%s): %.1f KB, avg gpu=%.2fms pack=%.2fms (%.1f FPS)\n",
-           fno, w, h, fps,
-           deb ? "deblock" : "nodeblock",
-           hp ? "halfpel" : "fullpel",
-           pintra ? "p-intra" : "p-only",
+    printf("Encoded %d frames (%dx%d@%d, preset=%s profile=%s %s/%s/%s): %.1f KB, avg gpu=%.2fms pack=%.2fms (%.1f FPS)\n",
+           fno, w, h, fps, preset_name, profile_name,
+           cfg.enable_deblock ? "deblock" : "nodeblock",
+           cfg.enable_halfpel ? "halfpel" : "fullpel",
+           cfg.enable_p_intra ? "p-intra" : "p-only",
            (double)total_bytes / 1024.0,
            fno ? sum_gpu / fno : 0.0,
            fno ? sum_pack / fno : 0.0,
@@ -195,16 +210,27 @@ static int cmd_decode(int argc, char **argv) {
 
 static int cmd_bench(int argc, char **argv) {
     int w = 1280, h = 720, n = 120;
+    const char *preset_name = "medium", *profile_name = "baseline";
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-w") && i + 1 < argc) w = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-h") && i + 1 < argc) h = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--preset") && i + 1 < argc) preset_name = argv[++i];
+        else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile_name = argv[++i];
     }
     char gname[128] = {0};
     if (!cu264_probe(gname, sizeof(gname))) { fprintf(stderr, "CUDA GPU unavailable\n"); return 1; }
 
     Cu264EncConfig cfg;
     cu264_enc_config_default(&cfg, w, h, 60, 5000);
+    if (cu264_enc_config_preset(&cfg, preset_name) != 0) {
+        fprintf(stderr, "Unknown --preset '%s' (supported: ultrafast, superfast, veryfast, faster, fast, medium, slow)\n", preset_name);
+        return 1;
+    }
+    if (cu264_enc_config_profile(&cfg, profile_name) != 0) {
+        fprintf(stderr, "Unsupported --profile '%s' (cu264 supports H.264 Constrained Baseline: 'baseline')\n", profile_name);
+        return 1;
+    }
     void *enc = cu264_enc_create(&cfg);
     void *dec = cu264_dec_create();
     if (!enc || !dec) { fprintf(stderr, "context creation failed\n"); return 1; }
@@ -255,7 +281,7 @@ static int cmd_bench(int argc, char **argv) {
     }
 
     int wn = (n > 2) ? (n - 2) : n;
-    printf("GPU: %s (%dx%d x %d frames)\n", gname, w, h, n);
+    printf("GPU: %s (%dx%d x %d frames, preset=%s, profile=%s)\n", gname, w, h, n, preset_name, profile_name);
     printf("Encode v2: GPU=%.2fms + CAVLC=%.2fms = %.2fms/frame (%.1f FPS) | %.1f kbps\n",
            egpu / wn, epack / wn, (egpu + epack) / wn, 1000.0 * wn / (egpu + epack),
            (total_bytes * 8.0) / ((double)n / 60.0) / 1000.0);

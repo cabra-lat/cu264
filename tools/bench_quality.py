@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--src", default=None)
     ap.add_argument("--ss", default="0", help="start offset (s) into --src")
     ap.add_argument("--presets", default="ultrafast,veryfast")
+    ap.add_argument("--cu-presets", default="medium", help="comma-separated cu264 presets to test")
     args = ap.parse_args()
     w, h = map(int, args.size.split("x"))
     TMP.mkdir(exist_ok=True)
@@ -79,10 +80,12 @@ def main():
     rows = []
     for br in map(int, args.bitrates.split(",")):
         outs = []
-        cu = TMP / f"cu_{br}.h264"
-        sh([str(ROOT / "cu264"), "encode", "-i", str(nv12), "-o", str(cu), "-w", str(w), "-h", str(h),
-            "--fps", str(args.fps), "--bitrate", str(br)])
-        outs.append(("cu264", cu))
+        for cp in args.cu_presets.split(","):
+            cu = TMP / f"cu_{cp}_{br}.h264"
+            sh([str(ROOT / "cu264"), "encode", "-i", str(nv12), "-o", str(cu), "-w", str(w), "-h", str(h),
+                "--fps", str(args.fps), "--bitrate", str(br), "--preset", cp])
+            label = "cu264" if args.cu_presets == "medium" else f"cu264 {cp}"
+            outs.append((label, cu))
         for pr in args.presets.split(","):
             xo = TMP / f"x264_{pr}_{br}.h264"
             sh(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}",
