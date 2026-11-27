@@ -12,13 +12,13 @@ gcc -std=c11 app.c $(pkg-config --cflags --libs cu264) -o app
 ```
 
 ### Windows (MSVC)
-- Static library (`cu264_static.lib`, no extra preprocessor defines needed):
+- Static library (`cu264_static.lib`, no extra preprocessor defines needed; pass `/MD` to match CMake's Release CRT):
   ```cmd
-  cl /std:c11 app.c /Iinclude cu264_static.lib
+  cl /std:c11 /MD app.c /Iinclude cu264_static.lib
   ```
 - Shared DLL (`cu264.dll` via `cu264.lib`; `-DCU264_DLL` optional for `__declspec(dllimport)`):
   ```cmd
-  cl /std:c11 /DCU264_DLL app.c /Iinclude cu264.lib
+  cl /std:c11 /MD /DCU264_DLL app.c /Iinclude cu264.lib
   ```
 
 ---

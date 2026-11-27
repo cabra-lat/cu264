@@ -138,9 +138,9 @@ jobs:
           stage\bin\cu264.exe --help || exit /b 1
           echo #include ^<cu264.h^> > link_test.c
           echo int main(void) { Cu264EncConfig c; cu264_enc_config_default(^&c, 1280, 720, 60, 4500); return c.width == 1280 ? 0 : 1; } >> link_test.c
-          cl /nologo /std:c11 /W4 /WX link_test.c /Istage\include stage\lib\cu264_static.lib /link /OUT:link_static.exe || exit /b 1
+          cl /nologo /std:c11 /W4 /WX /MD link_test.c /Istage\include stage\lib\cu264_static.lib /link /OUT:link_static.exe || exit /b 1
           link_static.exe || exit /b 1
-          cl /nologo /std:c11 /W4 /WX /DCU264_DLL link_test.c /Istage\include stage\lib\cu264.lib /link /OUT:link_dll.exe || exit /b 1
+          cl /nologo /std:c11 /W4 /WX /MD /DCU264_DLL link_test.c /Istage\include stage\lib\cu264.lib /link /OUT:link_dll.exe || exit /b 1
           copy /Y stage\bin\cu264.dll . || exit /b 1
           link_dll.exe || exit /b 1
           python -m pip install --upgrade numpy setuptools wheel || exit /b 1
