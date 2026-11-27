@@ -18,10 +18,17 @@
 extern "C" {
 #endif
 
+/** Return number of visible CUDA GPUs (0 if CUDA Driver unavailable). */
+int cu264_device_count(void);
+
 /**
- * Probe CUDA availability and verify that all cu264 PTX kernels load cleanly.
+ * Probe CUDA availability on the specified GPU (device_id < 0 resolves CU264_DEVICE or 0)
+ * and verify that all cu264 PTX kernels load cleanly.
  * Returns 1 if ready, 0 otherwise. Optionally writes the GPU name into `device_name`.
  */
+int cu264_probe_device(int device_id, char *device_name, int max_len);
+
+/** Convenience wrapper equivalent to `cu264_probe_device(-1, device_name, max_len)`. */
 int cu264_probe(char *device_name, int max_len);
 
 /* ─────────────────────────────── Encoder API ─────────────────────────────── */
@@ -51,6 +58,7 @@ typedef struct {
     int enable_p_intra; /* 1 = Intra I_16x16 MB fallback inside P-frames ON (default), 0 = OFF */
     int preset;         /* Cu264Preset (default: CU264_PRESET_MEDIUM = 0) */
     int profile;        /* Cu264Profile (default: CU264_PROFILE_BASELINE = 0) */
+    int device_id;      /* CUDA device index (-1 = CU264_DEVICE env or GPU 0) */
 } Cu264EncConfig;
 
 typedef struct {
@@ -102,6 +110,21 @@ int cu264_enc_encode_nv12(
     Cu264EncStats *out_stats
 );
 
+/**
+ * Encode one planar YUV420p (I420) frame into H.264 Annex-B byte-stream.
+ * `*out_buf` remains valid until the next encode or `cu264_enc_destroy` call.
+ * Returns 0 on success, non-zero on error.
+ */
+int cu264_enc_encode_yuv420p(
+    void *enc,
+    const uint8_t *y_plane, int y_stride,
+    const uint8_t *u_plane, int u_stride,
+    const uint8_t *v_plane, int v_stride,
+    int force_idr,
+    const uint8_t **out_buf,
+    Cu264EncStats *out_stats
+);
+
 /** Destroy an encoder context and release CUDA device/host memory. */
 void cu264_enc_destroy(void *enc);
 
@@ -121,6 +144,9 @@ typedef struct {
     double parse_ms;
     double gpu_ms;
 } Cu264DecFrame;
+
+/** Create a CUDA H.264 Constrained Baseline decoder context on a specific GPU (-1 = auto). */
+void *cu264_dec_create_device(int device_id);
 
 /** Create a CUDA H.264 Constrained Baseline decoder context. Returns NULL on failure. */
 void *cu264_dec_create(void);

@@ -144,6 +144,8 @@ All conformance tests verify 0 `ffmpeg` decode errors and exact pixel equality (
 
 - `cu264_enc` (`1280×720`, 120 frames, `medium` deblock ON/OFF, `ultrafast`, `superfast`)
 - `cu264_self_deblock`, `cu264_self_nodeblock`, `cu264_self_ultrafast`, `cu264_self_superfast` (`1280×720`, 120 frames each)
+- `yuv420p_vs_nv12_crop_640x360` (planar `YUV420p` matches `NV12` byte-for-byte on non-multiple-of-16 cropped frames)
+- `cli_y4m_stdin_stdout_pipe` (`ffmpeg` Y4M -> `cu264 encode -i - -o -` -> `cu264 decode -i - -o - --y4m` -> `ffmpeg`, bit-exact)
 - `libx264_baseline_720p_refs3_deblock` (`1280×720`, 24 frames, `refs=3`, deblocking ON, `P_16x8`/`P_8x16`/`P_8x8`/`I_4x4`/`I_16x16`/`P_Skip`)
 - `libx264_baseline_640x360_crop_nodeblock` (`640×360` cropped from `368`, 24 frames, `refs=1`, deblocking OFF)
 - `libx264_baseline_640x360_crop_refs3_deblock` (`640×360` cropped from `368`, 24 frames, `refs=3`, deblocking ON)
@@ -153,21 +155,29 @@ All conformance tests verify 0 `ffmpeg` decode errors and exact pixel equality (
 ## Building, Installing & Testing
 
 ```bash
-# Build libcu264.so, libcu264.a, and ./cu264 (no CUDA Toolkit required)
+# Build libcu264.so.0, libcu264.a, and ./cu264 (no CUDA Toolkit required)
 make
 
-# Install libraries, header, CLI, and cu264.pc (supports DESTDIR & PREFIX)
+# Install libraries (with SONAME libcu264.so.0), header, CLI, and cu264.pc
 make install PREFIX=/usr/local
 
-# Probe local GPU, Driver API load, and all 10 PTX kernels
+# Probe local GPU (supports --device N or CU264_DEVICE=N)
 ./cu264 probe
+
+# Zero-temp-file pipe with FFmpeg (auto-detects Y4M header & streams stdout Annex-B H.264)
+ffmpeg -i input.mp4 -pix_fmt yuv420p -f yuv4mpegpipe - | \
+  ./cu264 encode -i - -o - --preset superfast --bitrate 6000 | \
+  ffmpeg -f h264 -i - -c copy out.mp4
+
+# Decode to Y4M or raw NV12 / YUV420p via files or pipes
+./cu264 decode -i out.h264 -o - --y4m --fps 60 > decoded.y4m
 
 # Run encode + decode benchmark (e.g. 1280x720 medium, or 1920x1080 superfast)
 ./cu264 bench -w 1280 -h 720 -n 120 --preset medium
 ./cu264 bench -w 1920 -h 1080 -n 90 --preset superfast
 
-# Encode raw NV12 with an explicit x264-style preset & profile
-./cu264 encode -i in.nv12 -o out.h264 -w 1920 -h 1080 --fps 60 --bitrate 8000 --preset ultrafast --profile baseline
+# Encode raw NV12 or YUV420p/I420 with explicit x264-style preset & profile
+./cu264 encode -i in.yuv -o out.h264 -w 1920 -h 1080 --fps 60 --pix-fmt yuv420p --preset ultrafast --profile baseline
 
 # Run full bit-exact conformance suite (requires python3 + numpy + ffmpeg/libx264)
 make test
@@ -191,8 +201,8 @@ make ptx
 `cu264` is natively packageable on NixOS and directly compatible with `nixpkgs`:
 
 - **Pure GPL-2.0-or-later sandbox build:** Builds cleanly from checked-in `src/cu264_ptx.h` with only `gcc` and `gnumake`—no `cudaPackages` or unfree build inputs required.
-- **Zero-wrapper NixOS GPU runtime:** [`src/cu264_common.c`](src/cu264_common.c) automatically probes `/run/opengl-driver/lib/libcuda.so.1` via `dlopen`, so the packaged binary works out of the box on NixOS hosts without `LD_LIBRARY_PATH` overrides.
-- **Standard outputs:** [`package.nix`](package.nix) installs `$out/bin/cu264`, `$out/lib/libcu264.{so,a}`, `$out/include/cu264.h`, and `$out/lib/pkgconfig/cu264.pc`, and [`flake.nix`](flake.nix) provides `packages`, `apps`, `overlays.default`, `checks` (including `pkg-config` linkage), and `devShells`.
+- **Zero-wrapper Linux / NixOS / WSL2 GPU runtime:** [`src/cu264_common.c`](src/cu264_common.c) automatically probes `libcuda.so.1`, `/run/opengl-driver/lib/libcuda.so.1` (NixOS), and `/usr/lib/wsl/lib/libcuda.so.1` (WSL2) via `dlopen`, with multi-GPU selection (`--device N` or `CU264_DEVICE`).
+- **Standard outputs:** [`package.nix`](package.nix) installs `$out/bin/cu264`, `$out/lib/libcu264.{so*,a}`, `$out/include/cu264.h`, and `$out/lib/pkgconfig/cu264.pc`, and [`flake.nix`](flake.nix) provides `packages`, `apps`, `overlays.default`, `checks` (including `pkg-config` linkage), and `devShells`.
 
 ```bash
 # Build, run sandbox checks, probe host GPU, or run full test suite via Nix Flakes
@@ -232,6 +242,7 @@ void *enc = cu264_enc_create(&cfg);
 
 const uint8_t *nal = NULL;
 Cu264EncStats stats;
+/* Accepts both NV12 (`cu264_enc_encode_nv12`) and planar YUV420p (`cu264_enc_encode_yuv420p`): */
 cu264_enc_encode_nv12(enc, y_ptr, y_stride, uv_ptr, uv_stride, 0, &nal, &stats);
 cu264_enc_destroy(enc);
 ```

@@ -1,6 +1,7 @@
 *.o
 *.a
 *.so
+*.so.*
 cu264
 cu264_cli
 result

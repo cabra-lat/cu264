@@ -8,108 +8,345 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+static void set_binary_mode(FILE *f) { _setmode(_fileno(f), _O_BINARY); }
+#else
+static void set_binary_mode(FILE *f) { (void)f; }
+#endif
+
 #include "cu264.h"
+
+enum {
+    PIX_AUTO = 0,
+    PIX_NV12 = 1,
+    PIX_YUV420P = 2,
+    PIX_Y4M = 3
+};
 
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage:\n"
-        "  %s probe\n"
-        "  %s encode -i in.nv12 -o out.h264 -w W -h H [--fps 30] [--bitrate 4500]\n"
-        "            [--preset medium] [--profile baseline] [--no-deblock] [--no-halfpel] [--no-p-intra]\n"
-        "  %s decode -i in.h264 -o out.yuv [--nv12]\n"
-        "  %s bench [-w 1280] [-h 720] [-n 120] [--preset medium] [--profile baseline]\n"
+        "  %s probe [--device N]\n"
+        "  %s encode -i <in|-> -o <out.h264|-> [-w W -h H] [--fps 30] [--bitrate 4500]\n"
+        "            [--pix-fmt auto|nv12|yuv420p|i420|y4m] [--preset medium] [--profile baseline]\n"
+        "            [--device N] [--no-deblock] [--no-halfpel] [--no-p-intra]\n"
+        "  %s decode -i <in.h264|-> -o <out|-> [--nv12 | --y4m] [--fps 30] [--device N]\n"
+        "  %s bench [-w 1280] [-h 720] [-n 120] [--preset medium] [--profile baseline] [--device N]\n"
         "\nPresets:  ultrafast, superfast, veryfast, faster, fast, medium (default), slow\n"
-        "Profiles: baseline (Constrained Baseline, default)\n",
+        "Profiles: baseline (Constrained Baseline, default)\n"
+        "Input:    Raw NV12, YUV420p/I420, or YUV4MPEG2 (.y4m, auto-detected on files & stdin)\n",
         prog, prog, prog, prog);
 }
 
-static int cmd_probe(void) {
+/* Read exact n bytes (looping across pipe chunks). Returns 1=ok, 0=clean EOF before any byte, -1=truncated/error. */
+static int read_exact(FILE *f, uint8_t *dst, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        size_t r = fread(dst + got, 1, n - got, f);
+        if (r == 0) {
+            if (ferror(f)) return -1;
+            return (got == 0) ? 0 : -1;
+        }
+        got += r;
+    }
+    return 1;
+}
+
+static int parse_y4m_line_rest(FILE *f, char *line, size_t cap) {
+    size_t n = 0;
+    for (;;) {
+        int c = fgetc(f);
+        if (c == EOF) return -1;
+        if (c == '\n') break;
+        if (n + 1 < cap) line[n++] = (char)c;
+    }
+    line[n] = '\0';
+    return 0;
+}
+
+static int parse_y4m_header_fields(char *line, int *w, int *h, int *fps) {
+    char *p = line;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (!*p) break;
+        char *tok = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r') p++;
+        if (*p) *p++ = '\0';
+        if (tok[0] == 'W') *w = atoi(tok + 1);
+        else if (tok[0] == 'H') *h = atoi(tok + 1);
+        else if (tok[0] == 'F') {
+            int num = 0, den = 1;
+            if (sscanf(tok + 1, "%d:%d", &num, &den) == 2 && num > 0 && den > 0) {
+                int f = (num + den / 2) / den;
+                if (f < 1) f = 1;
+                *fps = f;
+            }
+        } else if (tok[0] == 'C') {
+            const char *csp = tok + 1;
+            if (strcmp(csp, "420") && strcmp(csp, "420jpeg") &&
+                strcmp(csp, "420mpeg2") && strcmp(csp, "420paldv")) {
+                fprintf(stderr, "Unsupported Y4M colorspace '%s' (only 8-bit 4:2:0 supported)\n", tok);
+                return -1;
+            }
+        } else if (tok[0] == 'I') {
+            if (tok[1] != 'p' && tok[1] != '?') {
+                fprintf(stderr, "Warning: Y4M interlace mode '%s' treated as progressive\n", tok);
+            }
+        }
+    }
+    if (*w <= 0 || *h <= 0) {
+        fprintf(stderr, "Invalid Y4M header (missing W/H)\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* Returns 1 if FRAME read cleanly, 0 on clean EOF, -1 on error. */
+static int read_y4m_frame_hdr(FILE *f) {
+    uint8_t tag[5];
+    int rc = read_exact(f, tag, sizeof(tag));
+    if (rc <= 0) return rc;
+    if (memcmp(tag, "FRAME", 5) != 0) {
+        fprintf(stderr, "Malformed Y4M frame marker\n");
+        return -1;
+    }
+    for (;;) {
+        int c = fgetc(f);
+        if (c == EOF) return -1;
+        if (c == '\n') break;
+    }
+    return 1;
+}
+
+static int parse_pix_fmt(const char *s) {
+    if (!strcmp(s, "auto")) return PIX_AUTO;
+    if (!strcmp(s, "nv12")) return PIX_NV12;
+    if (!strcmp(s, "yuv420p") || !strcmp(s, "i420")) return PIX_YUV420P;
+    if (!strcmp(s, "y4m")) return PIX_Y4M;
+    return -1;
+}
+
+static int has_y4m_ext(const char *p) {
+    if (!p) return 0;
+    size_t n = strlen(p);
+    return (n >= 4 && (!strcmp(p + n - 4, ".y4m") || !strcmp(p + n - 4, ".Y4M")));
+}
+
+static int cmd_probe(int argc, char **argv) {
+    int dev_id = -1;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--device") && i + 1 < argc) dev_id = atoi(argv[++i]);
+        else { fprintf(stderr, "Unknown probe option '%s'\n", argv[i]); return 1; }
+    }
     char name[128] = {0};
-    int ok = cu264_probe(name, (int)sizeof(name));
+    int cnt = cu264_device_count();
+    int ok = cu264_probe_device(dev_id, name, (int)sizeof(name));
     if (ok) {
-        printf("cu264: READY (GPU: %s, 10 CUDA kernels loaded)\n", name[0] ? name : "NVIDIA CUDA");
+        printf("cu264: READY (GPU: %s, 10 CUDA kernels loaded, visible GPUs: %d)\n",
+               name[0] ? name : "NVIDIA CUDA", cnt);
         return 0;
     }
-    fprintf(stderr, "cu264: FAILED (no CUDA Driver / compatible GPU)\n");
+    fprintf(stderr, "cu264: FAILED (no CUDA Driver / compatible GPU for device %d, visible GPUs: %d)\n", dev_id, cnt);
     return 1;
 }
 
 static int cmd_encode(int argc, char **argv) {
     const char *in_path = NULL, *out_path = NULL;
     const char *preset_name = "medium", *profile_name = "baseline";
-    int w = 0, h = 0, fps = 30, br = 4500, no_deb = 0, no_hp = 0, no_pi = 0;
+    int pix_fmt = PIX_AUTO, dev_id = -1;
+    int w = 0, h = 0, fps = 30, fps_set = 0, br = 4500, no_deb = 0, no_hp = 0, no_pi = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-i") && i + 1 < argc) in_path = argv[++i];
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out_path = argv[++i];
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) w = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-h") && i + 1 < argc) h = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) { fps = atoi(argv[++i]); fps_set = 1; }
         else if (!strcmp(argv[i], "--bitrate") && i + 1 < argc) br = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--preset") && i + 1 < argc) preset_name = argv[++i];
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile_name = argv[++i];
+        else if (!strcmp(argv[i], "--pix-fmt") && i + 1 < argc) {
+            pix_fmt = parse_pix_fmt(argv[++i]);
+            if (pix_fmt < 0) {
+                fprintf(stderr, "Unsupported --pix-fmt '%s' (supported: auto, nv12, yuv420p, i420, y4m)\n", argv[i]);
+                return 1;
+            }
+        } else if (!strcmp(argv[i], "--device") && i + 1 < argc) dev_id = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-deblock")) no_deb = 1;
         else if (!strcmp(argv[i], "--no-halfpel")) no_hp = 1;
         else if (!strcmp(argv[i], "--no-p-intra")) no_pi = 1;
+        else { fprintf(stderr, "Unknown encode option '%s'\n", argv[i]); usage(argv[0]); return 1; }
     }
-    if (!in_path || !out_path || w <= 0 || h <= 0) { usage(argv[0]); return 1; }
+    if (!in_path || !out_path) { usage(argv[0]); return 1; }
+
+    int stdin_in = (!strcmp(in_path, "-"));
+    int stdout_out = (!strcmp(out_path, "-"));
+    FILE *fi = stdin_in ? stdin : fopen(in_path, "rb");
+    if (!fi) { perror("fopen input"); return 1; }
+    if (stdin_in) set_binary_mode(fi);
+
+    uint8_t pre_buf[10];
+    size_t pre_len = 0;
+    if (pix_fmt == PIX_AUTO || pix_fmt == PIX_Y4M) {
+        int prc = read_exact(fi, pre_buf, sizeof(pre_buf));
+        if (prc <= 0) {
+            fprintf(stderr, "Failed reading input header\n");
+            if (!stdin_in) fclose(fi);
+            return 1;
+        }
+        pre_len = sizeof(pre_buf);
+        if (memcmp(pre_buf, "YUV4MPEG2 ", 10) == 0) {
+            pix_fmt = PIX_Y4M;
+        } else if (pix_fmt == PIX_Y4M) {
+            fprintf(stderr, "Expected YUV4MPEG2 header on input\n");
+            if (!stdin_in) fclose(fi);
+            return 1;
+        } else {
+            pix_fmt = PIX_NV12;
+        }
+    }
+
+    if (pix_fmt == PIX_Y4M) {
+        char y4m_line[512];
+        if (parse_y4m_line_rest(fi, y4m_line, sizeof(y4m_line)) != 0) {
+            fprintf(stderr, "Truncated Y4M header\n");
+            if (!stdin_in) fclose(fi);
+            return 1;
+        }
+        int y4m_w = 0, y4m_h = 0, y4m_fps = 30;
+        if (parse_y4m_header_fields(y4m_line, &y4m_w, &y4m_h, &y4m_fps) != 0) {
+            if (!stdin_in) fclose(fi);
+            return 1;
+        }
+        if (w <= 0) w = y4m_w;
+        if (h <= 0) h = y4m_h;
+        if (!fps_set) fps = y4m_fps;
+        pre_len = 0;
+    } else if (has_y4m_ext(in_path)) {
+        fprintf(stderr, "Warning: .y4m extension detected without YUV4MPEG2 header\n");
+    }
+
+    if (w <= 0 || h <= 0) {
+        fprintf(stderr, "Missing -w/-h dimensions for raw %s input\n", pix_fmt == PIX_YUV420P ? "yuv420p" : "nv12");
+        if (!stdin_in) fclose(fi);
+        return 1;
+    }
 
     Cu264EncConfig cfg;
     cu264_enc_config_default(&cfg, w, h, fps, br);
+    cfg.device_id = dev_id;
     if (cu264_enc_config_preset(&cfg, preset_name) != 0) {
         fprintf(stderr, "Unknown --preset '%s' (supported: ultrafast, superfast, veryfast, faster, fast, medium, slow)\n", preset_name);
+        if (!stdin_in) fclose(fi);
         return 1;
     }
     if (cu264_enc_config_profile(&cfg, profile_name) != 0) {
         fprintf(stderr, "Unsupported --profile '%s' (cu264 supports H.264 Constrained Baseline: 'baseline')\n", profile_name);
+        if (!stdin_in) fclose(fi);
         return 1;
     }
     if (no_deb) cfg.enable_deblock = 0;
     if (no_hp)  cfg.enable_halfpel = 0;
     if (no_pi)  cfg.enable_p_intra = 0;
 
-    FILE *fi = fopen(in_path, "rb");
-    FILE *fo = fopen(out_path, "wb");
-    if (!fi || !fo) { perror("fopen"); return 1; }
+    FILE *fo = stdout_out ? stdout : fopen(out_path, "wb");
+    if (!fo) { perror("fopen output"); if (!stdin_in) fclose(fi); return 1; }
+    if (stdout_out) set_binary_mode(fo);
 
     void *enc = cu264_enc_create(&cfg);
-    if (!enc) { fprintf(stderr, "cu264_enc_create failed\n"); return 1; }
+    if (!enc) {
+        fprintf(stderr, "cu264_enc_create failed\n");
+        if (!stdin_in) fclose(fi);
+        if (!stdout_out) fclose(fo);
+        return 1;
+    }
 
+    int cw = (w + 1) >> 1;
+    int ch = (h + 1) >> 1;
     size_t y_sz = (size_t)w * h;
-    size_t uv_sz = y_sz / 2;
-    uint8_t *buf = (uint8_t *)malloc(y_sz + uv_sz);
+    size_t c_sz = (size_t)cw * ch;
+    size_t frame_sz = (pix_fmt == PIX_NV12) ? (y_sz + (size_t)w * ch) : (y_sz + 2u * c_sz);
+    uint8_t *buf = (uint8_t *)malloc(frame_sz);
+    if (!buf) {
+        fprintf(stderr, "malloc frame buffer failed\n");
+        cu264_enc_destroy(enc);
+        if (!stdin_in) fclose(fi);
+        if (!stdout_out) fclose(fo);
+        return 1;
+    }
+
     int fno = 0;
     double sum_gpu = 0.0, sum_pack = 0.0;
     size_t total_bytes = 0;
+    int rc_status = 0;
 
-    while (fread(buf, 1, y_sz + uv_sz, fi) == y_sz + uv_sz) {
+    for (;;) {
+        if (pix_fmt == PIX_Y4M) {
+            int fhc = read_y4m_frame_hdr(fi);
+            if (fhc == 0) break;
+            if (fhc < 0) { rc_status = 1; break; }
+        }
+
+        int rrc;
+        if (pre_len > 0) {
+            size_t copy_n = pre_len < frame_sz ? pre_len : frame_sz;
+            memcpy(buf, pre_buf, copy_n);
+            pre_len = 0;
+            rrc = (copy_n < frame_sz) ? read_exact(fi, buf + copy_n, frame_sz - copy_n) : 1;
+            if (rrc == 0) rrc = -1;
+        } else {
+            rrc = read_exact(fi, buf, frame_sz);
+        }
+        if (rrc == 0) break;
+        if (rrc < 0) {
+            fprintf(stderr, "Truncated input frame %d\n", fno);
+            rc_status = 1;
+            break;
+        }
+
         const uint8_t *au = NULL;
         Cu264EncStats st;
-        if (cu264_enc_encode_nv12(enc, buf, w, buf + y_sz, w, 0, &au, &st) != 0) {
+        int erc = (pix_fmt == PIX_NV12)
+            ? cu264_enc_encode_nv12(enc, buf, w, buf + y_sz, w, 0, &au, &st)
+            : cu264_enc_encode_yuv420p(enc, buf, w, buf + y_sz, cw, buf + y_sz + c_sz, cw, 0, &au, &st);
+        if (erc != 0) {
             fprintf(stderr, "encode error at frame %d\n", fno);
-            return 1;
+            rc_status = 1;
+            break;
         }
-        fwrite(au, 1, (size_t)st.bytes, fo);
+        if (fwrite(au, 1, (size_t)st.bytes, fo) != (size_t)st.bytes) {
+            perror("fwrite");
+            rc_status = 1;
+            break;
+        }
         sum_gpu += st.gpu_ms;
         sum_pack += st.pack_ms;
         total_bytes += (size_t)st.bytes;
         fno++;
     }
 
-    printf("Encoded %d frames (%dx%d@%d, preset=%s profile=%s %s/%s/%s): %.1f KB, avg gpu=%.2fms pack=%.2fms (%.1f FPS)\n",
-           fno, w, h, fps, preset_name, profile_name,
-           cfg.enable_deblock ? "deblock" : "nodeblock",
-           cfg.enable_halfpel ? "halfpel" : "fullpel",
-           cfg.enable_p_intra ? "p-intra" : "p-only",
-           (double)total_bytes / 1024.0,
-           fno ? sum_gpu / fno : 0.0,
-           fno ? sum_pack / fno : 0.0,
-           (fno && (sum_gpu + sum_pack) > 0) ? (1000.0 * fno / (sum_gpu + sum_pack)) : 0.0);
+    FILE *msg_out = stdout_out ? stderr : stdout;
+    const char *fmt_str = (pix_fmt == PIX_Y4M) ? "y4m" : ((pix_fmt == PIX_YUV420P) ? "yuv420p" : "nv12");
+    if (rc_status == 0) {
+        fprintf(msg_out,
+               "Encoded %d frames (%dx%d@%d, %s, preset=%s profile=%s %s/%s/%s): %.1f KB, avg gpu=%.2fms pack=%.2fms (%.1f FPS)\n",
+               fno, w, h, fps, fmt_str, preset_name, profile_name,
+               cfg.enable_deblock ? "deblock" : "nodeblock",
+               cfg.enable_halfpel ? "halfpel" : "fullpel",
+               cfg.enable_p_intra ? "p-intra" : "p-only",
+               (double)total_bytes / 1024.0,
+               fno ? sum_gpu / fno : 0.0,
+               fno ? sum_pack / fno : 0.0,
+               (fno && (sum_gpu + sum_pack) > 0) ? (1000.0 * fno / (sum_gpu + sum_pack)) : 0.0);
+    }
 
     cu264_enc_destroy(enc);
     free(buf);
-    fclose(fi);
-    fclose(fo);
-    return 0;
+    if (!stdin_in) fclose(fi);
+    if (!stdout_out) fclose(fo);
+    else fflush(fo);
+    return rc_status;
 }
 
 static int find_sc(const uint8_t *buf, size_t n, size_t start, size_t *sc_len) {
@@ -128,60 +365,116 @@ static int find_sc(const uint8_t *buf, size_t n, size_t start, size_t *sc_len) {
 
 static int cmd_decode(int argc, char **argv) {
     const char *in_path = NULL, *out_path = NULL;
-    int as_nv12 = 0;
+    int as_nv12 = 0, as_y4m = 0, fps = 30, dev_id = -1;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-i") && i + 1 < argc) in_path = argv[++i];
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out_path = argv[++i];
         else if (!strcmp(argv[i], "--nv12")) as_nv12 = 1;
+        else if (!strcmp(argv[i], "--y4m")) as_y4m = 1;
+        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--device") && i + 1 < argc) dev_id = atoi(argv[++i]);
+        else { fprintf(stderr, "Unknown decode option '%s'\n", argv[i]); usage(argv[0]); return 1; }
     }
     if (!in_path || !out_path) { usage(argv[0]); return 1; }
+    if (as_nv12 && as_y4m) {
+        fprintf(stderr, "Cannot combine --nv12 and --y4m\n");
+        return 1;
+    }
+    if (fps < 1) fps = 30;
 
-    FILE *fi = fopen(in_path, "rb");
-    FILE *fo = fopen(out_path, "wb");
-    if (!fi || !fo) { perror("fopen"); return 1; }
+    int stdin_in = (!strcmp(in_path, "-"));
+    int stdout_out = (!strcmp(out_path, "-"));
+    FILE *fi = stdin_in ? stdin : fopen(in_path, "rb");
+    FILE *fo = stdout_out ? stdout : fopen(out_path, "wb");
+    if (!fi || !fo) {
+        perror("fopen");
+        if (fi && !stdin_in) fclose(fi);
+        if (fo && !stdout_out) fclose(fo);
+        return 1;
+    }
+    if (stdin_in) set_binary_mode(fi);
+    if (stdout_out) set_binary_mode(fo);
 
-    fseek(fi, 0, SEEK_END);
-    long fsz = ftell(fi);
-    fseek(fi, 0, SEEK_SET);
-    uint8_t *bs = (uint8_t *)malloc((size_t)fsz);
-    if (!bs || fread(bs, 1, (size_t)fsz, fi) != (size_t)fsz) return 1;
-    fclose(fi);
+    void *dec = cu264_dec_create_device(dev_id);
+    if (!dec) {
+        fprintf(stderr, "cu264_dec_create failed\n");
+        if (!stdin_in) fclose(fi);
+        if (!stdout_out) fclose(fo);
+        return 1;
+    }
 
-    void *dec = cu264_dec_create();
-    if (!dec) { fprintf(stderr, "cu264_dec_create failed\n"); return 1; }
+    size_t cap = 512u * 1024u, len = 0, pos = 0;
+    uint8_t *bs = (uint8_t *)malloc(cap);
+    if (!bs) { cu264_dec_destroy(dec); if (!stdin_in) fclose(fi); if (!stdout_out) fclose(fo); return 1; }
 
-    // Group Annex-B NALs into one Access Unit per VCL slice NAL (1 or 5)
-    size_t pos = 0;
-    int frames = 0;
+    int eof = 0, y4m_hdr_written = 0, frames = 0, rc_status = 0;
     double sum_parse = 0.0, sum_gpu = 0.0;
-    while (pos < (size_t)fsz) {
-        size_t au_start = pos;
-        int got_vcl = 0;
-        size_t scan = pos;
-        size_t au_end = (size_t)fsz;
-        while (scan < (size_t)fsz) {
-            size_t sc_len = 0;
-            int sc = find_sc(bs, (size_t)fsz, scan, &sc_len);
-            if (sc < 0) { au_end = (size_t)fsz; break; }
-            size_t hdr_pos = (size_t)sc + sc_len;
-            if (hdr_pos >= (size_t)fsz) break;
-            uint8_t nt = bs[hdr_pos] & 0x1F;
-            if (got_vcl) {
-                au_end = (size_t)sc;
+
+    for (;;) {
+        if (pos > 0) {
+            if (len > pos) memmove(bs, bs + pos, len - pos);
+            len -= pos;
+            pos = 0;
+        }
+
+        size_t au_end = 0;
+        int have_au = 0;
+        for (;;) {
+            int got_vcl = 0;
+            size_t scan = 0;
+            size_t safe_len = eof ? len : ((len > 4) ? (len - 4) : 0);
+            int complete = 0;
+            while (scan < safe_len) {
+                size_t sc_len = 0;
+                int sc = find_sc(bs, eof ? len : safe_len, scan, &sc_len);
+                if (sc < 0) break;
+                size_t hdr_pos = (size_t)sc + sc_len;
+                if (hdr_pos >= len) break;
+                if (got_vcl) {
+                    au_end = (size_t)sc;
+                    complete = 1;
+                    break;
+                }
+                uint8_t nt = bs[hdr_pos] & 0x1F;
+                if (nt == 1 || nt == 5) got_vcl = 1;
+                scan = hdr_pos + 1;
+            }
+            if (complete) { have_au = 1; break; }
+            if (eof) {
+                if (got_vcl) { au_end = len; have_au = 1; }
                 break;
             }
-            if (nt == 1 || nt == 5) got_vcl = 1;
-            scan = hdr_pos + 1;
+            if (len + 262144u > cap) {
+                cap *= 2u;
+                uint8_t *nb = (uint8_t *)realloc(bs, cap);
+                if (!nb) { fprintf(stderr, "out of memory\n"); rc_status = 1; break; }
+                bs = nb;
+            }
+            size_t nr = fread(bs + len, 1, cap - len, fi);
+            if (nr == 0) {
+                if (ferror(fi)) { perror("fread"); rc_status = 1; break; }
+                eof = 1;
+            } else {
+                len += nr;
+            }
         }
-        if (!got_vcl) break;
+        if (rc_status != 0 || !have_au) break;
 
         Cu264DecFrame fr;
-        int rc = cu264_dec_decode_au(dec, bs + au_start, (int)(au_end - au_start), &fr);
+        int rc = cu264_dec_decode_au(dec, bs, (int)au_end, &fr);
         if (rc < 0) {
-            fprintf(stderr, "decode failed at byte %zu (frame %d)\n", au_start, frames);
-            return 1;
+            fprintf(stderr, "decode failed at frame %d\n", frames);
+            rc_status = 1;
+            break;
         }
         if (rc > 0) {
+            if (as_y4m) {
+                if (!y4m_hdr_written) {
+                    fprintf(fo, "YUV4MPEG2 W%d H%d F%d:1 Ip C420\n", fr.width, fr.height, fps);
+                    y4m_hdr_written = 1;
+                }
+                fwrite("FRAME\n", 1, 6, fo);
+            }
             if (as_nv12) {
                 fwrite(fr.nv12, 1, (size_t)fr.width * fr.height * 3u / 2u, fo);
             } else {
@@ -196,20 +489,25 @@ static int cmd_decode(int argc, char **argv) {
         pos = au_end;
     }
 
-    printf("Decoded %d frames: avg parse=%.2fms gpu=%.2fms (%.1f FPS)\n",
-           frames,
-           frames ? sum_parse / frames : 0.0,
-           frames ? sum_gpu / frames : 0.0,
-           (frames && (sum_parse + sum_gpu) > 0) ? (1000.0 * frames / (sum_parse + sum_gpu)) : 0.0);
+    FILE *msg_out = stdout_out ? stderr : stdout;
+    if (rc_status == 0) {
+        fprintf(msg_out, "Decoded %d frames: avg parse=%.2fms gpu=%.2fms (%.1f FPS)\n",
+               frames,
+               frames ? sum_parse / frames : 0.0,
+               frames ? sum_gpu / frames : 0.0,
+               (frames && (sum_parse + sum_gpu) > 0) ? (1000.0 * frames / (sum_parse + sum_gpu)) : 0.0);
+    }
 
     cu264_dec_destroy(dec);
     free(bs);
-    fclose(fo);
-    return 0;
+    if (!stdin_in) fclose(fi);
+    if (!stdout_out) fclose(fo);
+    else fflush(fo);
+    return rc_status;
 }
 
 static int cmd_bench(int argc, char **argv) {
-    int w = 1280, h = 720, n = 120;
+    int w = 1280, h = 720, n = 120, dev_id = -1;
     const char *preset_name = "medium", *profile_name = "baseline";
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-w") && i + 1 < argc) w = atoi(argv[++i]);
@@ -217,12 +515,15 @@ static int cmd_bench(int argc, char **argv) {
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--preset") && i + 1 < argc) preset_name = argv[++i];
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile_name = argv[++i];
+        else if (!strcmp(argv[i], "--device") && i + 1 < argc) dev_id = atoi(argv[++i]);
+        else { fprintf(stderr, "Unknown bench option '%s'\n", argv[i]); usage(argv[0]); return 1; }
     }
     char gname[128] = {0};
-    if (!cu264_probe(gname, sizeof(gname))) { fprintf(stderr, "CUDA GPU unavailable\n"); return 1; }
+    if (!cu264_probe_device(dev_id, gname, sizeof(gname))) { fprintf(stderr, "CUDA GPU unavailable\n"); return 1; }
 
     Cu264EncConfig cfg;
     cu264_enc_config_default(&cfg, w, h, 60, 5000);
+    cfg.device_id = dev_id;
     if (cu264_enc_config_preset(&cfg, preset_name) != 0) {
         fprintf(stderr, "Unknown --preset '%s' (supported: ultrafast, superfast, veryfast, faster, fast, medium, slow)\n", preset_name);
         return 1;
@@ -232,14 +533,12 @@ static int cmd_bench(int argc, char **argv) {
         return 1;
     }
     void *enc = cu264_enc_create(&cfg);
-    void *dec = cu264_dec_create();
+    void *dec = cu264_dec_create_device(dev_id);
     if (!enc || !dec) { fprintf(stderr, "context creation failed\n"); return 1; }
 
     size_t y_sz = (size_t)w * h, uv_sz = y_sz / 2;
     uint8_t *y_buf = (uint8_t *)malloc(y_sz);
     uint8_t *uv_buf = (uint8_t *)malloc(uv_sz);
-    uint8_t *enc_rec_nv12 = NULL;
-    (void)enc_rec_nv12;
 
     double egpu = 0.0, epack = 0.0, dparse = 0.0, dgpu = 0.0;
     size_t total_bytes = 0;
@@ -250,7 +549,6 @@ static int cmd_bench(int argc, char **argv) {
                 y_buf[r * w + c] = (uint8_t)(((c + f * 3) ^ (r + f)) & 0xFF);
             }
         }
-        // Bright moving rectangle to exercise half-pel & intra fallback at cut frame n/2
         int bx = (f * 5) % (w - 160), by = (f * 3) % (h - 120);
         if (f >= n / 2) {
             for (int r = 0; r < 120; r++) {
@@ -273,7 +571,7 @@ static int cmd_bench(int argc, char **argv) {
         if (cu264_dec_decode_au(dec, au, es.bytes, &df) != 1 || df.width != w || df.height != h) {
             fprintf(stderr, "decode failed %d\n", f); return 1;
         }
-        if (f >= 2) { // skip cold frame 0..1 from avg
+        if (f >= 2) {
             egpu += es.gpu_ms; epack += es.pack_ms;
             dparse += df.parse_ms; dgpu += df.gpu_ms;
         }
@@ -300,7 +598,7 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 0;
     }
-    if (!strcmp(argv[1], "probe")) return cmd_probe();
+    if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);
     if (!strcmp(argv[1], "encode")) return cmd_encode(argc, argv);
     if (!strcmp(argv[1], "decode")) return cmd_decode(argc, argv);
     if (!strcmp(argv[1], "bench")) return cmd_bench(argc, argv);

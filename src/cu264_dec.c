@@ -1547,11 +1547,12 @@ static int rbsp_unescape(Cu264DecCtx *d, const uint8_t *nal, int nal_len) {
     return out;
 }
 
-void *cu264_dec_create(void) {
-    if (!cu264_load_cuda()) return NULL;
+void *cu264_dec_create_device(int device_id) {
+    CUdevice dev = 0;
+    if (cu264_resolve_device(device_id, &dev) != 0) return NULL;
     Cu264DecCtx *d = (Cu264DecCtx *)calloc(1, sizeof(Cu264DecCtx));
     if (!d) return NULL;
-    if (g_cu264_cu.cuDeviceGet(&d->cu_dev, 0) != 0) goto fail;
+    d->cu_dev = dev;
     if (g_cu264_cu.cuCtxCreate_v2(&d->cu_ctx, CU264_CTX_BLOCKING_SYNC, d->cu_dev) != 0) goto fail;
     if (g_cu264_cu.cuModuleLoadData(&d->cu_mod, cu264_get_ptx()) != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_dec_inter, d->cu_mod, "k_dec_inter_mb") != 0) goto fail;
@@ -1568,6 +1569,10 @@ void *cu264_dec_create(void) {
 fail:
     cu264_dec_destroy(d);
     return NULL;
+}
+
+void *cu264_dec_create(void) {
+    return cu264_dec_create_device(-1);
 }
 
 int cu264_dec_decode_au(void *dec, const uint8_t *annexb, int size, Cu264DecFrame *out_frame) {

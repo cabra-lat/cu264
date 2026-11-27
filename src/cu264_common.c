@@ -31,6 +31,7 @@ int cu264_load_cuda(void) {
     const char *cands[] = {
         "libcuda.so.1",
         "/run/opengl-driver/lib/libcuda.so.1",
+        "/usr/lib/wsl/lib/libcuda.so.1",
         "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
         "/usr/lib64/libcuda.so.1",
         NULL
@@ -112,10 +113,37 @@ int cu264_load_cuda(void) {
     return 1;
 }
 
-int cu264_probe(char *device_name, int max_len) {
+int cu264_device_count(void) {
     if (!cu264_load_cuda()) return 0;
+    int cnt = 0;
+    if (g_cu264_cu.cuDeviceGetCount(&cnt) != 0 || cnt <= 0) return 0;
+    return cnt;
+}
+
+int cu264_resolve_device(int requested_id, CUdevice *out_dev) {
+    if (!out_dev || !cu264_load_cuda()) return -1;
+    int cnt = 0;
+    if (g_cu264_cu.cuDeviceGetCount(&cnt) != 0 || cnt <= 0) return -1;
+    int id = requested_id;
+    if (id < 0) {
+        const char *env = getenv("CU264_DEVICE");
+        if (env && env[0]) {
+            char *end = NULL;
+            long v = strtol(env, &end, 10);
+            if (*end == '\0' && v >= 0 && v < cnt) id = (int)v;
+            else return -1;
+        } else {
+            id = 0;
+        }
+    }
+    if (id < 0 || id >= cnt) return -1;
+    if (g_cu264_cu.cuDeviceGet(out_dev, id) != 0) return -1;
+    return 0;
+}
+
+int cu264_probe_device(int device_id, char *device_name, int max_len) {
     CUdevice dev = 0;
-    if (g_cu264_cu.cuDeviceGet(&dev, 0) != 0) return 0;
+    if (cu264_resolve_device(device_id, &dev) != 0) return 0;
     if (device_name && max_len > 0) {
         device_name[0] = '\0';
         g_cu264_cu.cuDeviceGetName(device_name, max_len, dev);
@@ -150,4 +178,8 @@ int cu264_probe(char *device_name, int max_len) {
     }
     g_cu264_cu.cuCtxDestroy_v2(ctx);
     return ok;
+}
+
+int cu264_probe(char *device_name, int max_len) {
+    return cu264_probe_device(-1, device_name, max_len);
 }

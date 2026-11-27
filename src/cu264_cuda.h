@@ -119,6 +119,7 @@ typedef struct {
 extern Cu264CudaApi g_cu264_cu;
 
 int cu264_load_cuda(void);
+int cu264_resolve_device(int requested_id, CUdevice *out_dev);
 const char *cu264_get_ptx(void);
 double cu264_mono_ms(void);
 

@@ -35,6 +35,7 @@ class Cu264EncConfig(ctypes.Structure):
         ("enable_p_intra", ctypes.c_int),
         ("preset", ctypes.c_int),
         ("profile", ctypes.c_int),
+        ("device_id", ctypes.c_int),
     ]
 
 
@@ -67,6 +68,10 @@ class Cu264DecFrame(ctypes.Structure):
     ]
 
 
+LIB.cu264_device_count.argtypes = []
+LIB.cu264_device_count.restype = ctypes.c_int
+LIB.cu264_probe_device.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+LIB.cu264_probe_device.restype = ctypes.c_int
 LIB.cu264_probe.argtypes = [ctypes.c_char_p, ctypes.c_int]
 LIB.cu264_probe.restype = ctypes.c_int
 LIB.cu264_enc_config_default.argtypes = [ctypes.POINTER(Cu264EncConfig), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -85,8 +90,20 @@ LIB.cu264_enc_encode_nv12.argtypes = [
     ctypes.POINTER(Cu264EncStats),
 ]
 LIB.cu264_enc_encode_nv12.restype = ctypes.c_int
+LIB.cu264_enc_encode_yuv420p.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(Cu264EncStats),
+]
+LIB.cu264_enc_encode_yuv420p.restype = ctypes.c_int
 LIB.cu264_enc_destroy.argtypes = [ctypes.c_void_p]
 
+LIB.cu264_dec_create_device.argtypes = [ctypes.c_int]
+LIB.cu264_dec_create_device.restype = ctypes.c_void_p
 LIB.cu264_dec_create.argtypes = []
 LIB.cu264_dec_create.restype = ctypes.c_void_p
 LIB.cu264_dec_decode_au.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(Cu264DecFrame)]
@@ -339,7 +356,61 @@ def main():
     make_x264_stream(x264_3, 640, 360, refs=3, deblock=True)
     verify_bitexact("libx264_baseline_640x360_crop_refs3_deblock", x264_3, 640, 360)
 
-    print("\n[ALL PASS] Milestone 2 & Milestone 3 verified bit-exact!")
+    # Tier 1 API & Pipe Tests: YUV420p byte-identical vs NV12 + Y4M/stdin/stdout streaming roundtrip
+    assert LIB.cu264_device_count() >= 1
+    assert LIB.cu264_probe_device(0, dev, 128) == 1
+    assert LIB.cu264_probe_device(99, dev, 128) == 0
+
+    # Verify cropped non-multiple-of-16 YUV420p produces byte-exact bitstream vs NV12
+    cw, ch = 640, 360
+    c_u_w, c_u_h = cw // 2, ch // 2
+    yy_c, xx_c = np.mgrid[0:ch, 0:cw]
+    y_c = ((xx_c * 3 + yy_c) & 0xFF).astype(np.uint8)
+    u_c = ((np.arange(c_u_w)[None, :] * 5 + np.arange(c_u_h)[:, None]) & 0xFF).astype(np.uint8)
+    v_c = ((255 - u_c)).astype(np.uint8)
+    uv_c = np.empty((c_u_h, cw), dtype=np.uint8)
+    uv_c[:, 0::2] = u_c
+    uv_c[:, 1::2] = v_c
+
+    def encode_one(use_i420: bool) -> bytes:
+        c = Cu264EncConfig()
+        LIB.cu264_enc_config_default(ctypes.byref(c), cw, ch, 30, 2000)
+        e = LIB.cu264_enc_create(ctypes.byref(c))
+        assert e
+        p = ctypes.c_void_p()
+        s = Cu264EncStats()
+        if use_i420:
+            rc = LIB.cu264_enc_encode_yuv420p(e, y_c.ctypes.data, cw, u_c.ctypes.data, c_u_w, v_c.ctypes.data, c_u_w, 0, ctypes.byref(p), ctypes.byref(s))
+        else:
+            rc = LIB.cu264_enc_encode_nv12(e, y_c.ctypes.data, cw, uv_c.ctypes.data, cw, 0, ctypes.byref(p), ctypes.byref(s))
+        assert rc == 0 and s.bytes > 0
+        b = ctypes.string_at(p.value, s.bytes)
+        LIB.cu264_enc_destroy(e)
+        return b
+
+    assert encode_one(False) == encode_one(True), "YUV420p vs NV12 encoding mismatch!"
+    print("[PASS] yuv420p_vs_nv12_crop_640x360: byte-exact identical bitstream!")
+
+    # CLI pipe test: ffmpeg testsrc2 Y4M -> cu264 encode -i - -o - -> cu264 decode -i - -o - --y4m -> ffmpeg verify
+    cli = str(ROOT / "cu264")
+    y4m_bytes = subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
+        "-frames:v", "12", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-",
+    ], capture_output=True, check=True).stdout
+    enc_p = subprocess.run([cli, "encode", "-i", "-", "-o", "-", "--preset", "superfast"],
+                           input=y4m_bytes, capture_output=True, check=True)
+    dec_p = subprocess.run([cli, "decode", "-i", "-", "-o", "-", "--y4m", "--fps", "30"],
+                           input=enc_p.stdout, capture_output=True, check=True)
+    ff_dec = subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "h264", "-i", "-", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+    ], input=enc_p.stdout, capture_output=True, check=True).stdout
+    cli_yuv = subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "yuv4mpegpipe", "-i", "-", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+    ], input=dec_p.stdout, capture_output=True, check=True).stdout
+    assert len(cli_yuv) == len(ff_dec) and cli_yuv == ff_dec, "CLI Y4M stdin/stdout pipeline mismatch!"
+    print("[PASS] cli_y4m_stdin_stdout_pipe: 12 frames (640x360) BIT-EXACT Y4M pipeline roundtrip!")
+
+    print("\n[ALL PASS] Milestone 2, Milestone 3 & CLI Y4M/YUV420p pipelines verified bit-exact!")
 
 
 if __name__ == "__main__":

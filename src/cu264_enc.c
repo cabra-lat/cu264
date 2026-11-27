@@ -948,6 +948,7 @@ void cu264_enc_config_default(Cu264EncConfig *cfg, int width, int height, int fp
     cfg->enable_p_intra = 1;
     cfg->preset = CU264_PRESET_MEDIUM;
     cfg->profile = CU264_PROFILE_BASELINE;
+    cfg->device_id = -1;
 }
 
 int cu264_enc_config_preset(Cu264EncConfig *cfg, const char *preset_name) {
@@ -1064,7 +1065,7 @@ void *cu264_enc_create(const Cu264EncConfig *cfg) {
     }
     c->aq_pivot = 104;
 
-    if (g_cu264_cu.cuDeviceGet(&c->cu_dev, 0) != 0) goto fail;
+    if (cu264_resolve_device(cfg->device_id, &c->cu_dev) != 0) goto fail;
     if (g_cu264_cu.cuCtxCreate_v2(&c->cu_ctx, CU264_CTX_BLOCKING_SYNC, c->cu_dev) != 0) goto fail;
     if (g_cu264_cu.cuModuleLoadData(&c->cu_mod, cu264_get_ptx()) != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_me, c->cu_mod, "k_pframe_me") != 0) goto fail;
@@ -1166,23 +1167,9 @@ static int select_idr_qp(const Cu264EncCtx *c, int cur_qp) {
     return i_qp;
 }
 
-int cu264_enc_encode_nv12(
-    void *enc,
-    const uint8_t *y_plane, int y_stride,
-    const uint8_t *uv_plane, int uv_stride,
-    int force_idr,
-    const uint8_t **out_buf,
-    Cu264EncStats *out_stats
-) {
-    Cu264EncCtx *c = (Cu264EncCtx *)enc;
-    if (!c || !y_plane || !uv_plane) return -1;
-    g_cu264_cu.cuCtxSetCurrent(c->cu_ctx);
-
-    double t0 = cu264_mono_ms();
+static void stage_luma_padded(Cu264EncCtx *c, const uint8_t *y_plane, int y_stride) {
     int w = c->width, h = c->height;
     int cw_bytes = c->orig_w;
-    int ch_rows = (c->orig_h + 1) >> 1;
-
     if (cw_bytes == w && y_stride == w) {
         memcpy(c->h_src_y, y_plane, (size_t)w * c->orig_h);
     } else {
@@ -1194,26 +1181,14 @@ int cu264_enc_encode_nv12(
     for (int y = c->orig_h; y < h; y++) {
         memcpy(c->h_src_y + (size_t)y * w, c->h_src_y + (size_t)(c->orig_h - 1) * w, (size_t)w);
     }
+}
 
+static int enc_submit_staged_frame(
+    Cu264EncCtx *c, double t0, int force_idr,
+    const uint8_t **out_buf, Cu264EncStats *out_stats
+) {
+    int w = c->width, h = c->height;
     int ch = h >> 1;
-    if (cw_bytes == w && uv_stride == w) {
-        memcpy(c->h_src_uv, uv_plane, (size_t)w * ch_rows);
-    } else {
-        for (int y = 0; y < ch_rows; y++) {
-            memcpy(c->h_src_uv + (size_t)y * w, uv_plane + (size_t)y * uv_stride, (size_t)cw_bytes);
-            if (w > cw_bytes) {
-                uint8_t lu = c->h_src_uv[(size_t)y * w + cw_bytes - 2];
-                uint8_t lv = c->h_src_uv[(size_t)y * w + cw_bytes - 1];
-                for (int x = cw_bytes; x < w; x += 2) {
-                    c->h_src_uv[(size_t)y * w + x + 0] = lu;
-                    c->h_src_uv[(size_t)y * w + x + 1] = lv;
-                }
-            }
-        }
-    }
-    for (int y = ch_rows; y < ch; y++) {
-        memcpy(c->h_src_uv + (size_t)y * w, c->h_src_uv + (size_t)(ch_rows - 1) * w, (size_t)w);
-    }
 
     g_cu264_cu.cuMemcpyHtoDAsync_v2(c->d_src_y, c->h_src_y, (size_t)w * h, c->stream);
     g_cu264_cu.cuMemcpyHtoDAsync_v2(c->d_src_uv, c->h_src_uv, (size_t)w * ch, c->stream);
@@ -1395,6 +1370,95 @@ int cu264_enc_encode_nv12(
         out_stats->bytes = bw.len;
     }
     return 0;
+}
+
+int cu264_enc_encode_nv12(
+    void *enc,
+    const uint8_t *y_plane, int y_stride,
+    const uint8_t *uv_plane, int uv_stride,
+    int force_idr,
+    const uint8_t **out_buf,
+    Cu264EncStats *out_stats
+) {
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || !y_plane || !uv_plane) return -1;
+    g_cu264_cu.cuCtxSetCurrent(c->cu_ctx);
+
+    double t0 = cu264_mono_ms();
+    stage_luma_padded(c, y_plane, y_stride);
+
+    int w = c->width, h = c->height;
+    int cw_bytes = c->orig_w;
+    int ch_rows = (c->orig_h + 1) >> 1;
+    int ch = h >> 1;
+    if (cw_bytes == w && uv_stride == w) {
+        memcpy(c->h_src_uv, uv_plane, (size_t)w * ch_rows);
+    } else {
+        for (int y = 0; y < ch_rows; y++) {
+            memcpy(c->h_src_uv + (size_t)y * w, uv_plane + (size_t)y * uv_stride, (size_t)cw_bytes);
+            if (w > cw_bytes) {
+                uint8_t lu = c->h_src_uv[(size_t)y * w + cw_bytes - 2];
+                uint8_t lv = c->h_src_uv[(size_t)y * w + cw_bytes - 1];
+                for (int x = cw_bytes; x < w; x += 2) {
+                    c->h_src_uv[(size_t)y * w + x + 0] = lu;
+                    c->h_src_uv[(size_t)y * w + x + 1] = lv;
+                }
+            }
+        }
+    }
+    for (int y = ch_rows; y < ch; y++) {
+        memcpy(c->h_src_uv + (size_t)y * w, c->h_src_uv + (size_t)(ch_rows - 1) * w, (size_t)w);
+    }
+
+    return enc_submit_staged_frame(c, t0, force_idr, out_buf, out_stats);
+}
+
+int cu264_enc_encode_yuv420p(
+    void *enc,
+    const uint8_t *y_plane, int y_stride,
+    const uint8_t *u_plane, int u_stride,
+    const uint8_t *v_plane, int v_stride,
+    int force_idr,
+    const uint8_t **out_buf,
+    Cu264EncStats *out_stats
+) {
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || !y_plane || !u_plane || !v_plane) return -1;
+    g_cu264_cu.cuCtxSetCurrent(c->cu_ctx);
+
+    double t0 = cu264_mono_ms();
+    stage_luma_padded(c, y_plane, y_stride);
+
+    int w = c->width, h = c->height;
+    int cw_c = (c->orig_w + 1) >> 1;
+    int ch_rows = (c->orig_h + 1) >> 1;
+    int ch = h >> 1;
+    for (int y = 0; y < ch_rows; y++) {
+        const uint8_t *ur = u_plane + (size_t)y * u_stride;
+        const uint8_t *vr = v_plane + (size_t)y * v_stride;
+        uint8_t *uv = c->h_src_uv + (size_t)y * w;
+        int x = 0;
+        for (; x + 4 <= cw_c; x += 4) {
+            uv[2 * x + 0] = ur[x + 0]; uv[2 * x + 1] = vr[x + 0];
+            uv[2 * x + 2] = ur[x + 1]; uv[2 * x + 3] = vr[x + 1];
+            uv[2 * x + 4] = ur[x + 2]; uv[2 * x + 5] = vr[x + 2];
+            uv[2 * x + 6] = ur[x + 3]; uv[2 * x + 7] = vr[x + 3];
+        }
+        for (; x < cw_c; x++) {
+            uv[2 * x + 0] = ur[x];
+            uv[2 * x + 1] = vr[x];
+        }
+        uint8_t lu = ur[cw_c - 1], lv = vr[cw_c - 1];
+        for (int px = cw_c * 2; px < w; px += 2) {
+            uv[px + 0] = lu;
+            uv[px + 1] = lv;
+        }
+    }
+    for (int y = ch_rows; y < ch; y++) {
+        memcpy(c->h_src_uv + (size_t)y * w, c->h_src_uv + (size_t)(ch_rows - 1) * w, (size_t)w);
+    }
+
+    return enc_submit_staged_frame(c, t0, force_idr, out_buf, out_stats);
 }
 
 void cu264_enc_destroy(void *enc) {
