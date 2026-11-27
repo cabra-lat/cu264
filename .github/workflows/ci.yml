@@ -79,7 +79,8 @@ jobs:
           mkdir -p bindings/python/cu264/_lib
           cp -P libcu264.so* include/cu264.h bindings/python/cu264/_lib/
           python3 -m pip wheel --no-deps --no-build-isolation ./bindings/python -w /tmp/wheels
-          wheel tags --platform-tag manylinux_2_28_x86_64 --remove /tmp/wheels/*.whl 2>/dev/null || true
+          python3 -m wheel tags --platform-tag manylinux_2_28_x86_64 --remove /tmp/wheels/*.whl
+          ls -la /tmp/wheels/*-manylinux_2_28_x86_64.whl
           python3 -m pip install --break-system-packages --no-deps --force-reinstall /tmp/wheels/*.whl
           (cd /tmp && python3 -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Linux wheel loaded OK:', cu264.__file__)")
 
@@ -148,6 +149,6 @@ jobs:
           copy /Y stage\bin\cu264.dll bindings\python\cu264\_lib\ || exit /b 1
           copy /Y include\cu264.h bindings\python\cu264\_lib\ || exit /b 1
           python -m pip wheel --no-deps --no-build-isolation .\bindings\python -w dist_wheels || exit /b 1
-          python -c "import glob, subprocess, sys; whls = sorted(glob.glob('dist_wheels/*.whl')); assert whls; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', '--force-reinstall'] + whls)" || exit /b 1
+          python -c "import glob, subprocess, sys; whls = sorted(glob.glob('dist_wheels/*.whl')); assert whls; subprocess.check_call([sys.executable, '-m', 'wheel', 'tags', '--platform-tag', 'win_amd64', '--remove'] + whls); tagged = sorted(glob.glob('dist_wheels/*-win_amd64.whl')); assert tagged; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', '--force-reinstall'] + tagged)" || exit /b 1
           pushd stage && python -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Windows wheel loaded OK:', cu264.__file__)" && popd || exit /b 1
           python tests\test_python_bindings.py --cpu-only || exit /b 1

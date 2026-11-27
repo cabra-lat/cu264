@@ -74,8 +74,8 @@ jobs:
           mkdir -p bindings/python/cu264/_lib
           cp -P libcu264.so* include/cu264.h bindings/python/cu264/_lib/
           python3 -m pip wheel --no-deps --no-build-isolation ./bindings/python -w dist-wheels
-          wheel tags --platform-tag manylinux_2_28_x86_64 --remove dist-wheels/*.whl
-          cp dist-wheels/*.whl dist-release/
+          python3 -m wheel tags --platform-tag manylinux_2_28_x86_64 --remove dist-wheels/*.whl
+          cp dist-wheels/*-manylinux_2_28_x86_64.whl dist-release/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -119,8 +119,8 @@ jobs:
           Copy-Item include\cu264.h "bindings\python\cu264\_lib\"
           python -m pip wheel --no-deps --no-build-isolation .\bindings\python -w dist-wheels
           $whls = @(Get-ChildItem dist-wheels\*.whl | ForEach-Object FullName)
-          wheel tags --platform-tag win_amd64 --remove @whls
-          $tagged = @(Get-ChildItem dist-wheels\*.whl | ForEach-Object FullName)
+          python -m wheel tags --platform-tag win_amd64 --remove @whls
+          $tagged = @(Get-ChildItem dist-wheels\*-win_amd64.whl | ForEach-Object FullName)
           python -m pip install --no-deps --force-reinstall @tagged
           Push-Location stage
           python -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Windows release wheel OK:', cu264.__file__)"
