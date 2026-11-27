@@ -1,0 +1,108 @@
+# Getting Started & CLI Usage
+
+`cu264` ships a self-contained CLI (`cu264` / `cu264.exe`), shared & static C libraries, Python bindings, and plugins with **zero CUDA Toolkit dependencies**—you only need an NVIDIA graphics driver installed (`libcuda.so.1` on Linux/WSL2 or `nvcuda.dll` on Windows).
+
+---
+
+## Option 1: Download Prebuilt GitHub Releases
+
+Download archives from the **GitHub Releases** page (verified with `SHA256SUMS.txt`):
+
+### Linux (`x86_64`)
+- Archive: `cu264-<tag>-linux-x86_64.tar.gz`
+  - Contains `bin/cu264`, `lib/libcu264.so*`, `lib/libcu264.a`, `lib/gstreamer-1.0/libgstcu264.so`, `lib/obs-plugins/64bit/obs-cu264.so`, `include/cu264.h`, and `lib/pkgconfig/cu264.pc`.
+```bash
+tar -xzf cu264-v0.2.0-linux-x86_64.tar.gz
+cd cu264-v0.2.0-linux-x86_64
+./bin/cu264 probe
+```
+
+### Windows (`x86_64`)
+- Archive: `cu264-<tag>-windows-x86_64.zip`
+  - Contains `bin\cu264.exe`, `bin\cu264.dll`, `lib\cu264.lib`, `lib\cu264_static.lib`, and `include\cu264.h`.
+  - No CUDA Toolkit DLLs or extra MinGW runtime DLLs required (`cu264.exe` imports only `KERNEL32.dll` and the OS C runtime, loading `System32\nvcuda.dll` dynamically).
+```cmd
+cu264.exe probe
+```
+
+### Python Wheel (`pip`)
+- Linux wheel: `cu264-<ver>-py3-none-manylinux_2_28_x86_64.whl`
+- Windows wheel: `cu264-<ver>-py3-none-win_amd64.whl`
+```bash
+pip install cu264-*.whl
+python3 -m cu264
+```
+
+---
+
+## Option 2: Building from Source
+
+### Linux / macOS-style POSIX (`gcc` + `make`)
+```bash
+make -j$(nproc)
+sudo make install PREFIX=/usr/local
+```
+
+### Windows (Visual Studio / MSVC + CMake)
+Open an **x64 Native Tools Command Prompt**:
+```cmd
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+cmake --install build --config Release --prefix stage
+stage\bin\cu264.exe probe
+```
+
+### Windows (MSYS2 / MinGW-w64)
+```cmd
+make -j%NUMBER_OF_PROCESSORS%
+cu264.exe probe
+```
+
+### Nix / NixOS (Native & Windows Cross-Compilation)
+```bash
+nix flake check
+nix build             # -> result/bin/cu264, result/lib/libcu264.so*
+nix build .#windows   # -> result/bin/cu264.exe, result/bin/cu264.dll, result/lib/libcu264.{dll.a,a}
+nix run . -- probe
+```
+
+---
+
+## CLI Quick Reference (`cu264`)
+
+### Probe GPUs & Select Device
+```bash
+cu264 probe
+cu264 probe --device 1
+CU264_DEVICE=1 cu264 probe
+```
+
+### Zero-Temp-File Piping with FFmpeg (`YUV4MPEG2` / `.y4m`)
+`-i -` reads from `stdin`, auto-detecting `YUV4MPEG2` headers (width, height, fps, colorspace); `-o -` streams Annex-B H.264 to `stdout`:
+```bash
+ffmpeg -i input.mp4 -pix_fmt yuv420p -f yuv4mpegpipe - | \
+  cu264 encode -i - -o - --preset superfast --bitrate 6000 | \
+  ffmpeg -f h264 -i - -c copy out.mp4
+```
+
+### Raw NV12 / YUV420p Encode & Decode
+```bash
+# Encode raw planar YUV420p (alias: i420) or semi-planar NV12
+cu264 encode -i in.yuv -o out.h264 -w 1920 -h 1080 --fps 60 --pix-fmt yuv420p --preset ultrafast --profile baseline
+
+# Decode Annex-B H.264 to YUV4MPEG2 (pipeable) or raw NV12 / YUV420p
+cu264 decode -i out.h264 -o - --y4m --fps 60 | mpv -
+cu264 decode -i out.h264 -o out.nv12 --nv12
+```
+
+### Presets & Options
+- `--preset`: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium` *(default)*, `slow`
+- `--profile`: `baseline` *(H.264 Constrained Baseline, default)*
+- Expert overrides: `--no-deblock`, `--no-halfpel`, `--no-p-intra`
+
+### Built-in Benchmarks (`host` and `--zero-copy` GPU-to-GPU)
+```bash
+cu264 bench -w 1280 -h 720 -n 120 --preset medium
+cu264 bench -w 1920 -h 1080 -n 90 --preset superfast --zero-copy
+cu264 bench -w 1920 -h 1080 -n 90 --preset ultrafast --zero-copy
+```

@@ -1,0 +1,112 @@
+# Multimedia Plugins: GStreamer, OBS Studio & FFmpeg
+
+`cu264` provides native integrations for **GStreamer 1.0**, **OBS Studio**, and **FFmpeg**.
+
+---
+
+## 1. GStreamer Plugin (`cu264enc` & `cu264dec`)
+
+Source: [`plugins/gstreamer/gstcu264.c`](../plugins/gstreamer/gstcu264.c)
+
+### Building
+Requires GStreamer 1.0 + `gst-plugins-base` development headers (`libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev` on Debian/Ubuntu, or `nix develop .#plugins`):
+```bash
+make -j$(nproc)
+make -C plugins/gstreamer
+# Outputs plugins/gstreamer/libgstcu264.so (or gstcu264.dll on Windows)
+```
+
+### Inspecting Elements & Pipeline Usage
+```bash
+export GST_PLUGIN_PATH="$PWD/plugins/gstreamer"
+gst-inspect-1.0 cu264enc
+gst-inspect-1.0 cu264dec
+```
+
+Encode `videotestsrc` (`NV12` or `I420`) to H.264 Annex-B or decode back to `NV12`:
+```bash
+gst-launch-1.0 videotestsrc num-buffers=120 ! \
+  video/x-raw,format=NV12,width=1280,height=720,framerate=60/1 ! \
+  cu264enc preset=superfast bitrate=4500 ! \
+  h264parse ! mp4mux ! filesink location=out.mp4
+
+# Live GPU encode -> decode loopback pipeline:
+gst-launch-1.0 videotestsrc num-buffers=60 ! \
+  video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! \
+  cu264enc preset=medium ! cu264dec ! autovideosink
+```
+
+### `cu264enc` Properties
+- `bitrate` (`guint`, kbps, default `4500`, live-updatable during playback)
+- `preset` (`gchararray`, `ultrafast`..`slow`, default `medium`)
+- `gop-size` (`gint`, IDR interval in frames; `0` = `fps`)
+- `device-id` (`gint`, CUDA GPU index; `-1` = auto / `CU264_DEVICE`)
+- `deblock`, `halfpel`, `p-intra` (`gboolean` overrides)
+
+### Testing GStreamer E2E Bit-Exactness
+```bash
+nix develop .#plugins --command python3 tests/test_gstreamer_plugin.py
+```
+
+---
+
+## 2. OBS Studio Encoder Plugin (`obs-cu264`)
+
+Source: [`plugins/obs/obs-cu264.c`](../plugins/obs/obs-cu264.c) (registers encoder ID `cu264_h264`)
+
+### Building
+Requires OBS `libobs` headers (`libobs-dev` on Debian/Ubuntu, or `nix develop .#plugins` where `OBS_INC` points to `obs-studio` `libobs/`):
+```bash
+make -j$(nproc)
+make -C plugins/obs OBS_INC=/usr/include/obs
+# Or with CMake:
+cmake -S plugins/obs -B build-obs -DOBS_INCLUDE_DIR="$OBS_INC"
+cmake --build build-obs --config Release
+```
+
+### Installing into OBS Studio
+- **Linux:**
+  ```bash
+  mkdir -p ~/.config/obs-studio/plugins/cu264/bin/64bit
+  cp plugins/obs/obs-cu264.so ~/.config/obs-studio/plugins/cu264/bin/64bit/
+  cp libcu264.so* ~/.config/obs-studio/plugins/cu264/bin/64bit/
+  ```
+- **Windows:**
+  Copy `obs-cu264.dll` and `cu264.dll` into `%APPDATA%\obs-studio\plugins\cu264\bin\64bit\`.
+
+Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu264 H.264 (CUDA Compute)`** (supports **NV12** and **I420**, presets `ultrafast..slow`, keyframe interval, GPU selection, and live bitrate updates via `OBS_ENCODER_CAP_DYN_BITRATE`).
+
+### Testing the OBS Plugin
+Compiles against real `<obs-module.h>` / `<obs-encoder.h>` ABI headers, loads `obs-cu264.so` via `dlopen`, and runs encode/update/extradata/decode verification:
+```bash
+nix develop .#plugins --command bash -c '
+  make -C plugins/obs OBS_INC="$OBS_INC"
+  gcc -O2 -Wall -Wextra -Werror -rdynamic -Iplugins/obs -Iinclude -I"$OBS_INC" \
+    tests/test_obs_plugin.c -L. -lcu264 -Wl,-rpath,. -ldl -o /tmp/test_obs_plugin
+  /tmp/test_obs_plugin ./plugins/obs/obs-cu264.so
+'
+```
+
+---
+
+## 3. FFmpeg Integration (`libavcodec` Bridge & Codec Module)
+
+Stock FFmpeg builds do not dynamically load third-party codec shared objects, so `cu264` offers two clean options in [`plugins/ffmpeg/`](../plugins/ffmpeg):
+
+1. **Drop-in C Bridge (No FFmpeg rebuild required):** [`cu264_avcodec_bridge.h`](../plugins/ffmpeg/cu264_avcodec_bridge.h) & [`cu264_avcodec_bridge.c`](../plugins/ffmpeg/cu264_avcodec_bridge.c)
+   - Encodes FFmpeg `AVFrame`s (`AV_PIX_FMT_NV12`, `AV_PIX_FMT_YUV420P`, or zero-copy **`AV_PIX_FMT_CUDA`** hardware frames!) directly into `AVPacket` (`cu264_ff_encode_avframe`), and decodes `AVPacket` -> `AV_PIX_FMT_NV12` `AVFrame` (`cu264_ff_decode_avpacket`).
+   - Builds with `make -C plugins/ffmpeg` using system `libavcodec` + `libavutil` (`<cuda.h>` not needed).
+2. **Custom FFmpeg Source Module (`h264_cu264`):** [`libavcodec_libcu264.c`](../plugins/ffmpeg/libavcodec_libcu264.c)
+   - `FFCodec` template ready to wire into `libavcodec/allcodecs.c` when compiling a custom FFmpeg tree.
+3. **FFmpeg CLI Pipe (Zero rebuild):** [`getting-started.md`](getting-started.md#zero-temp-file-piping-with-ffmpeg-yuv4mpeg2--y4m) documents zero-copy `Y4M` piping (`ffmpeg ... | cu264 encode -i - -o - | ffmpeg ...`).
+
+### Testing the FFmpeg C Bridge (`max_diff == 0` vs `libavcodec`)
+```bash
+nix develop .#plugins --command bash -c '
+  make -C plugins/ffmpeg
+  gcc -O2 -Wall -Wextra -Werror -Iplugins/ffmpeg -Iinclude $(pkg-config --cflags libavcodec libavutil) \
+    tests/test_ffmpeg_bridge.c plugins/ffmpeg/libcu264_avbridge.a -L. -lcu264 -Wl,-rpath,. \
+    $(pkg-config --libs libavcodec libavutil) -o /tmp/test_ffmpeg_bridge
+  /tmp/test_ffmpeg_bridge
+'
+```

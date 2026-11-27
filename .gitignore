@@ -8,11 +8,17 @@
 *.exp
 *.exe
 *.obj
+*.whl
 build/
+dist/
+*.egg-info/
+plugins/obs/obsconfig.h
 cu264
 cu264_cli
 result
+result-*
 __pycache__/
+.pytest_cache/
 *.pyc
 *.h264
 *.yuv

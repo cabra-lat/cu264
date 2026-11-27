@@ -16,6 +16,7 @@ Instead of linking against `libcudart` or shipping a heavyweight SDK, `cu264` em
 - **Bit-exact Decoder v1 (`max_diff Y=0, U=0, V=0` vs `ffmpeg`):** Multi-reference DPB (`max_num_ref_frames` up to 16 + reordering + sliding-window marking), `I_16x16` (`V/H/DC/Plane`), all 9 `I_4x4` directional modes, `I_PCM`, `P_Skip`, `P_16x16`, `P_16x8`, `P_8x16`, `P_8x8` (`8x8/8x4/4x8/4x4`), arbitrary SPS frame cropping, and shared ITU-T Sec. 8.7 deblocking.
 - **Encoder v2:** Coarse-to-fine SIMD `vabsdiff4` ME with temporal spatial-median MV prediction (`d_prev_meta`), **64-thread cooperative 6-tap Wiener half-pel & quarter-pel luma + 1/8-pel chroma ME/MC**, **`P_16x8` / `P_8x16` SATD motion partitioning**, **`I_4x4` 9-mode + `I_16x16` (`V/H/DC/Plane`) Intra coding** (`I_16x16` Intra fallback in P-frames), Variance AQ (`mb_qp_delta`), JVT-B118 DCT thresholding, parallel 32-thread/MB skewed-wavefront deblocking overlapped with asynchronous `d2h_stream` CAVLC packing, smoothed ABR rate control (`QP 10..51`), and **automatic Annex A Table A-1 `level_idc`** (`1.0`–`5.2`).
 - **Cross-platform (`Linux`, `Windows`, `WSL2`, `NixOS`):** Checked-in PTX means end users only need `gcc` & `make` on Linux (`make install` ships `cu264`, `libcu264.so`, `libcu264.a`, `cu264.h`, and `cu264.pc`) or CMake/MSVC/MinGW on Windows (`cu264.exe`, `cu264.dll`, `cu264_static.lib`), while Nix/NixOS provides pure native & Windows cross builds (`nix build`, `nix build .#windows`).
+- **Bindings, Plugins & Prebuilt Releases:** Ships Python bindings ([`bindings/python/`](bindings/python)) with NumPy + zero-copy PyTorch `__dlpack__` / CuPy `__cuda_array_interface__` support, **GStreamer** (`cu264enc`/`cu264dec`), **OBS Studio** (`obs-cu264`), and **FFmpeg** (`AVFrame`/`AVPacket` bridge & codec module), plus automated Linux/Windows binaries & wheels via GitHub Actions. See [`docs/`](docs/README.md).
 
 ---
 
@@ -226,6 +227,19 @@ nix build .#windows   # emits result/bin/cu264.exe, result/bin/cu264.dll, result
 
 ---
 
+## Documentation, Bindings & Plugins
+
+Detailed setup guides, release download instructions, and integration examples live in [`docs/`](docs/README.md):
+
+- [**Getting Started, Downloads & CLI**](docs/getting-started.md) — Prebuilt Linux `.tar.gz`, Windows `.zip`, `.whl` wheels (`SHA256SUMS.txt`), source builds, Y4M pipes, and multi-GPU CLI usage.
+- [**Python Bindings & GPU Zero-Copy**](docs/python-bindings.md) — [`bindings/python/`](bindings/python) `cu264` package (`pip install`), NumPy host arrays, PyTorch `__dlpack__`, and CuPy `__cuda_array_interface__`.
+- [**Multimedia Plugins**](docs/plugins.md) — [`plugins/gstreamer/`](plugins/gstreamer) (`cu264enc` / `cu264dec`), [`plugins/obs/`](plugins/obs) (`obs-cu264`), and [`plugins/ffmpeg/`](plugins/ffmpeg) (`cu264_avcodec_bridge` + `libavcodec_libcu264.c`).
+- [**C API & Zero-Copy Reference**](docs/c-api-and-zero-copy.md) — [`include/cu264.h`](include/cu264.h), `Cu264DevInput`, `Cu264DecDevFrame`, CUDA Primary Context sharing, and MSVC/Linux linking.
+
+Automated CI & Release builds live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (Linux plugins/C11/MinGW cross + Windows MSVC/wheels) and [`.github/workflows/release.yml`](.github/workflows/release.yml) (publishes Linux/Windows archives, wheels, and `SHA256SUMS.txt` on `v*` tags).
+
+---
+
 ## Nix & NixOS Packaging
 
 `cu264` is natively packageable on NixOS and directly compatible with `nixpkgs`:
@@ -287,7 +301,7 @@ cu264_enc_encode_device(enc, &dev_in, 0, &nal, &stats);
 cu264_enc_destroy(enc);
 ```
 
-See [include/cu264.h](include/cu264.h) for both host (`cu264_dec_decode_au`) and zero-copy GPU (`cu264_dec_decode_au_device` -> `Cu264DecDevFrame`) decoder APIs, and [CONTRIBUTING.md](CONTRIBUTING.md) if you want to help with persistent wavefront kernels or GStreamer/OBS/FFmpeg plugins.
+See [`include/cu264.h`](include/cu264.h) and [`docs/c-api-and-zero-copy.md`](docs/c-api-and-zero-copy.md) for host (`cu264_dec_decode_au`) and zero-copy GPU (`cu264_dec_decode_au_device` -> `Cu264DecDevFrame`) APIs, and [`CONTRIBUTING.md`](CONTRIBUTING.md) if you want to help with persistent wavefront kernels, B-frames, or CABAC/Main Profile.
 
 ## License
 

@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.16)
+project(obs-cu264 VERSION 0.2.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+set(OBS_INCLUDE_DIR "" CACHE PATH "Optional path to libobs headers (source tree libobs/)")
+if(NOT DEFINED CU264_TARGET)
+    find_library(CU264_LIB NAMES cu264 HINTS ${CMAKE_CURRENT_SOURCE_DIR}/../.. ${CMAKE_CURRENT_SOURCE_DIR}/../../build REQUIRED)
+    set(CU264_TARGET "${CU264_LIB}")
+endif()
+
+add_library(obs-cu264 MODULE obs-cu264.c)
+target_include_directories(obs-cu264 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+
+if(OBS_INCLUDE_DIR)
+    if(NOT EXISTS "${OBS_INCLUDE_DIR}/obsconfig.h")
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/obsconfig.h" "#pragma once\n#define OBS_INSTALL_PREFIX \"\"\n#define OBS_DATA_PATH \"\"\n")
+        target_include_directories(obs-cu264 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+    target_include_directories(obs-cu264 PRIVATE "${OBS_INCLUDE_DIR}")
+    target_link_libraries(obs-cu264 PRIVATE ${CU264_TARGET})
+else()
+    find_package(libobs REQUIRED)
+    target_link_libraries(obs-cu264 PRIVATE OBS::libobs ${CU264_TARGET})
+endif()
+
+if(WIN32)
+    set_target_properties(obs-cu264 PROPERTIES PREFIX "")
+endif()

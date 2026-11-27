@@ -50,14 +50,34 @@
         '';
       };
 
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [
-          pkgs.gcc
-          pkgs.gnumake
-          pkgs.pkg-config
-          (pkgs.python3.withPackages (p: [ p.numpy ]))
-          pkgs.ffmpeg
-        ];
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          packages = [
+            pkgs.gcc
+            pkgs.gnumake
+            pkgs.pkg-config
+            (pkgs.python3.withPackages (p: [ p.numpy ]))
+            pkgs.ffmpeg
+          ];
+        };
+
+        plugins = pkgs.mkShell {
+          packages = [
+            pkgs.gcc
+            pkgs.gnumake
+            pkgs.cmake
+            pkgs.pkg-config
+            (pkgs.python3.withPackages (p: [ p.numpy p.pytest p.setuptools p.wheel ]))
+            pkgs.ffmpeg
+            pkgs.ffmpeg.dev
+            pkgs.gst_all_1.gstreamer
+            pkgs.gst_all_1.gstreamer.dev
+            pkgs.gst_all_1.gst-plugins-base
+            pkgs.gst_all_1.gst-plugins-base.dev
+            pkgs.simde
+          ];
+          OBS_INC = "${pkgs.obs-studio.src}/libobs";
+        };
       };
     };
 }

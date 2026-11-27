@@ -4,25 +4,39 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
+  workflow_dispatch:
 
 jobs:
-  build:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build libcu264.so, libcu264.a, and cu264 CLI (no CUDA Toolkit required)
+      - name: Install plugin SDKs, Python packaging & MinGW cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base \
+            libavcodec-dev libavutil-dev \
+            libobs-dev \
+            cmake pkg-config gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
+            python3-pip python3-numpy python3-pytest python3-setuptools python3-wheel
+
+      - name: Build libcu264.so, libcu264.a, and cu264 CLI (no CUDA Toolkit)
         run: |
           make -j$(nproc)
-          test -f libcu264.so
+          test -f libcu264.so.0
           test -f libcu264.a
           test -x cu264
-          ./cu264 --help >/dev/null 2>&1
+          ./cu264 --help >/dev/null
 
-      - name: Verify staged install, pkg-config linkage, strict C11 header & CAVLC tables
+      - name: Verify C11 strict compilation, CMake, pkg-config & CAVLC tables
         run: |
           make install DESTDIR=/tmp/cu264-stage PREFIX=/usr
-          gcc -std=c11 -Wall -Wextra -Werror -Iinclude -fsyntax-only include/cu264.h
+          gcc -std=c11 -pedantic -Wall -Wextra -Werror -Iinclude -fsyntax-only include/cu264.h
+          gcc -std=c11 -Wvla -Wall -Wextra -Werror -Iinclude -c src/cu264_common.c src/cu264_enc.c src/cu264_dec.c tools/cu264_cli.c
+          rm -f cu264_common.o cu264_enc.o cu264_dec.o cu264_cli.o
           cat > /tmp/cu264_link_test.c <<'EOF'
           #include <cu264.h>
           int main(void) {
@@ -31,11 +45,13 @@ jobs:
               return (cfg.width == 1280 && cfg.height == 720) ? 0 : 1;
           }
           EOF
-          PKG_CONFIG_PATH=/tmp/cu264-stage/usr/lib/pkgconfig \
-            gcc -std=c11 -Wall -Wextra -Werror /tmp/cu264_link_test.c \
+          gcc -std=c11 -Wall -Wextra -Werror /tmp/cu264_link_test.c \
             -I/tmp/cu264-stage/usr/include -L/tmp/cu264-stage/usr/lib -lcu264 \
             -Wl,-rpath,/tmp/cu264-stage/usr/lib -o /tmp/cu264_link_test
           /tmp/cu264_link_test
+          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake -j$(nproc)
+          ctest --test-dir build-cmake --output-on-failure
           python3 - <<'EOF'
           import re
           from pathlib import Path
@@ -57,12 +73,50 @@ jobs:
           print("All CAVLC prefix tables verified cleanly.")
           EOF
 
+      - name: Build & smoke-test Python bindings, GStreamer, OBS, and FFmpeg plugins
+        run: |
+          CU264_CPU_ONLY=1 PYTHONPATH=bindings/python python3 tests/test_python_bindings.py
+          mkdir -p bindings/python/cu264/_lib
+          cp -P libcu264.so* include/cu264.h bindings/python/cu264/_lib/
+          python3 -m pip wheel --no-deps --no-build-isolation ./bindings/python -w /tmp/wheels
+          wheel tags --platform-tag manylinux_2_28_x86_64 --remove /tmp/wheels/*.whl 2>/dev/null || true
+
+          make -C plugins/gstreamer
+          GST_PLUGIN_PATH=plugins/gstreamer gst-inspect-1.0 cu264enc >/dev/null
+          GST_PLUGIN_PATH=plugins/gstreamer gst-inspect-1.0 cu264dec >/dev/null
+
+          make -C plugins/obs OBS_INC=/usr/include/obs
+          gcc -O2 -Wall -Wextra -Werror -rdynamic -Iplugins/obs -Iinclude -I/usr/include/obs \
+            tests/test_obs_plugin.c -L. -lcu264 -Wl,-rpath,. -ldl -o /tmp/test_obs_plugin
+          /tmp/test_obs_plugin ./plugins/obs/obs-cu264.so --cpu-only
+
+          make -C plugins/ffmpeg
+          gcc -O2 -Wall -Wextra -Werror -Iplugins/ffmpeg -Iinclude $(pkg-config --cflags libavcodec libavutil) \
+            tests/test_ffmpeg_bridge.c plugins/ffmpeg/libcu264_avbridge.a -L. -lcu264 -Wl,-rpath,. \
+            $(pkg-config --libs libavcodec libavutil) -o /tmp/test_ffmpeg_bridge
+
+      - name: Cross-compile Windows PE binaries with MinGW-w64 & verify exports
+        run: |
+          make clean
+          make TARGET=windows CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar \
+            CFLAGS="-O3 -std=c11 -Wvla -Wall -Wextra -Werror -Iinclude" -j$(nproc)
+          test -f cu264.exe
+          test -f cu264.dll
+          test -f libcu264.dll.a
+          test -f libcu264.a
+          x86_64-w64-mingw32-objdump -p cu264.dll | grep -q "cu264_enc_encode_device"
+          x86_64-w64-mingw32-objdump -p cu264.exe | grep -q "KERNEL32.dll"
+
   windows-msvc:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: ilammy/msvc-dev-cmd@v1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Configure & Build (MSVC + CMake)
         shell: cmd
@@ -71,7 +125,7 @@ jobs:
           cmake --build build --config Release --parallel
           ctest --test-dir build -C Release --output-on-failure
 
-      - name: Verify MSVC C11 linkage against cu264.dll and cu264_static.lib
+      - name: Verify MSVC C11 linkage & Python wheel packaging on Windows
         shell: cmd
         run: |
           cmake --install build --config Release --prefix stage
@@ -87,3 +141,10 @@ jobs:
           cl /nologo /std:c11 /W4 /WX /DCU264_DLL link_test.c /Istage\include stage\lib\cu264.lib /link /OUT:link_dll.exe
           copy /Y stage\bin\cu264.dll .
           link_dll.exe
+          python -m pip install --upgrade numpy setuptools wheel
+          if not exist bindings\python\cu264\_lib mkdir bindings\python\cu264\_lib
+          copy /Y stage\bin\cu264.dll bindings\python\cu264\_lib\
+          copy /Y include\cu264.h bindings\python\cu264\_lib\
+          python -m pip wheel --no-deps --no-build-isolation .\bindings\python -w dist_wheels
+          python -m pip install --force-reinstall dist_wheels\*.whl
+          python -c "import cu264; assert cu264.device_count() >= 0; print('Windows wheel loaded OK')"
