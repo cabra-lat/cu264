@@ -125,6 +125,33 @@ int cu264_enc_encode_yuv420p(
     Cu264EncStats *out_stats
 );
 
+typedef enum {
+    CU264_FMT_NV12    = 0, /* planes[0]=Y (strides[0]), planes[1]=UV (strides[1]) */
+    CU264_FMT_YUV420P = 1, /* planes[0]=Y, planes[1]=U, planes[2]=V */
+    CU264_FMT_BGRA    = 2, /* planes[0]=32-bit B,G,R,A pixels (BT.601 studio conversion on GPU) */
+    CU264_FMT_RGBA    = 3  /* planes[0]=32-bit R,G,B,A pixels (BT.601 studio conversion on GPU) */
+} Cu264DevPixFmt;
+
+typedef struct {
+    uint64_t planes[3];   /* CUDA CUdeviceptr values */
+    int      strides[3];  /* Row pitch in bytes for each active plane */
+    int      pix_fmt;     /* Cu264DevPixFmt */
+    void    *cuda_stream; /* Optional caller CUstream to sync via event before reading (NULL = ready) */
+} Cu264DevInput;
+
+/**
+ * Zero-copy encode directly from CUDA device memory (no host staging or PCIe upload).
+ * Tight, uncropped NV12 inputs are read directly in-place; strided/cropped NV12, YUV420p,
+ * BGRA, or RGBA inputs are padded/converted in VRAM on-GPU before encoding.
+ */
+int cu264_enc_encode_device(
+    void *enc,
+    const Cu264DevInput *input,
+    int force_idr,
+    const uint8_t **out_buf,
+    Cu264EncStats *out_stats
+);
+
 /** Destroy an encoder context and release CUDA device/host memory. */
 void cu264_enc_destroy(void *enc);
 
@@ -145,6 +172,22 @@ typedef struct {
     double gpu_ms;
 } Cu264DecFrame;
 
+typedef struct {
+    uint64_t y;           /* CUDA device pointer (CUdeviceptr) to cropped Y (stride = y_stride) */
+    uint64_t u;           /* CUDA device pointer to cropped Cb (stride = uv_stride) */
+    uint64_t v;           /* CUDA device pointer to cropped Cr (stride = uv_stride) */
+    uint64_t nv12;        /* CUDA device pointer to tight cropped NV12 (stride = nv12_stride == width) */
+    int width;
+    int height;
+    int y_stride;
+    int uv_stride;
+    int nv12_stride;
+    int frame_num;
+    int is_idr;
+    double parse_ms;
+    double gpu_ms;
+} Cu264DecDevFrame;
+
 /** Create a CUDA H.264 Constrained Baseline decoder context on a specific GPU (-1 = auto). */
 void *cu264_dec_create_device(int device_id);
 
@@ -157,13 +200,24 @@ void *cu264_dec_create(void);
  *   1 if a reconstructed picture was produced into `*out_frame`,
  *   0 if the input contained only parameter sets / non-VCL NALs (no frame output yet),
  *  <0 on parse/CUDA error.
- * Plane pointers in `*out_frame` stay valid until the next `cu264_dec_decode_au` or `cu264_dec_destroy`.
+ * Plane pointers in `*out_frame` stay valid until the next decode or `cu264_dec_destroy`.
  */
 int cu264_dec_decode_au(
     void *dec,
     const uint8_t *annexb,
     int size,
     Cu264DecFrame *out_frame
+);
+
+/**
+ * Zero-copy decode keeping reconstructed Y/U/V and tight NV12 strictly on GPU (zero D2H copies).
+ * Returned CUdeviceptr values remain valid until the next decode or `cu264_dec_destroy` call.
+ */
+int cu264_dec_decode_au_device(
+    void *dec,
+    const uint8_t *annexb,
+    int size,
+    Cu264DecDevFrame *out_frame
 );
 
 /** Destroy a decoder context and free DPB / device allocations. */

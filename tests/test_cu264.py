@@ -51,6 +51,15 @@ class Cu264EncStats(ctypes.Structure):
     ]
 
 
+class Cu264DevInput(ctypes.Structure):
+    _fields_ = [
+        ("planes", ctypes.c_uint64 * 3),
+        ("strides", ctypes.c_int * 3),
+        ("pix_fmt", ctypes.c_int),
+        ("cuda_stream", ctypes.c_void_p),
+    ]
+
+
 class Cu264DecFrame(ctypes.Structure):
     _fields_ = [
         ("y", ctypes.POINTER(ctypes.c_uint8)),
@@ -61,6 +70,24 @@ class Cu264DecFrame(ctypes.Structure):
         ("height", ctypes.c_int),
         ("y_stride", ctypes.c_int),
         ("uv_stride", ctypes.c_int),
+        ("frame_num", ctypes.c_int),
+        ("is_idr", ctypes.c_int),
+        ("parse_ms", ctypes.c_double),
+        ("gpu_ms", ctypes.c_double),
+    ]
+
+
+class Cu264DecDevFrame(ctypes.Structure):
+    _fields_ = [
+        ("y", ctypes.c_uint64),
+        ("u", ctypes.c_uint64),
+        ("v", ctypes.c_uint64),
+        ("nv12", ctypes.c_uint64),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("y_stride", ctypes.c_int),
+        ("uv_stride", ctypes.c_int),
+        ("nv12_stride", ctypes.c_int),
         ("frame_num", ctypes.c_int),
         ("is_idr", ctypes.c_int),
         ("parse_ms", ctypes.c_double),
@@ -100,6 +127,14 @@ LIB.cu264_enc_encode_yuv420p.argtypes = [
     ctypes.POINTER(Cu264EncStats),
 ]
 LIB.cu264_enc_encode_yuv420p.restype = ctypes.c_int
+LIB.cu264_enc_encode_device.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(Cu264DevInput),
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(Cu264EncStats),
+]
+LIB.cu264_enc_encode_device.restype = ctypes.c_int
 LIB.cu264_enc_destroy.argtypes = [ctypes.c_void_p]
 
 LIB.cu264_dec_create_device.argtypes = [ctypes.c_int]
@@ -108,6 +143,8 @@ LIB.cu264_dec_create.argtypes = []
 LIB.cu264_dec_create.restype = ctypes.c_void_p
 LIB.cu264_dec_decode_au.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(Cu264DecFrame)]
 LIB.cu264_dec_decode_au.restype = ctypes.c_int
+LIB.cu264_dec_decode_au_device.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(Cu264DecDevFrame)]
+LIB.cu264_dec_decode_au_device.restype = ctypes.c_int
 LIB.cu264_dec_destroy.argtypes = [ctypes.c_void_p]
 
 
@@ -410,7 +447,150 @@ def main():
     assert len(cli_yuv) == len(ff_dec) and cli_yuv == ff_dec, "CLI Y4M stdin/stdout pipeline mismatch!"
     print("[PASS] cli_y4m_stdin_stdout_pipe: 12 frames (640x360) BIT-EXACT Y4M pipeline roundtrip!")
 
-    print("\n[ALL PASS] Milestone 2, Milestone 3 & CLI Y4M/YUV420p pipelines verified bit-exact!")
+    # Zero-Copy Tier 2 Tests:
+    # 1. GPU-to-GPU cropped YUV420p & tight NV12 transcode (cu264_dec_decode_au_device -> cu264_enc_encode_device)
+    z_dec = LIB.cu264_dec_create()
+    assert z_dec
+    z_cfg_crop = Cu264EncConfig()
+    LIB.cu264_enc_config_default(ctypes.byref(z_cfg_crop), 640, 360, 30, 3500)
+    z_enc_crop = LIB.cu264_enc_create(ctypes.byref(z_cfg_crop))
+    assert z_enc_crop
+
+    src_stream_bs = x264_2.read_bytes()
+    aus_crop = split_annexb_aus(src_stream_bs)
+    assert len(aus_crop) == 24
+    trans_crop = bytearray()
+    ref_crop_dec = decode_with_ffmpeg(x264_2, 640, 360)
+    for idx_au, au_b in enumerate(aus_crop):
+        buf_au = (ctypes.c_uint8 * len(au_b)).from_buffer_copy(au_b)
+        df = Cu264DecDevFrame()
+        assert LIB.cu264_dec_decode_au_device(z_dec, ctypes.cast(buf_au, ctypes.c_void_p), len(au_b), ctypes.byref(df)) == 1
+        assert df.width == 640 and df.height == 360 and df.nv12 != 0
+        dev_in = Cu264DevInput()
+        if idx_au % 2 == 0:
+            # Test tight NV12 GPU pointer direct path
+            dev_in.pix_fmt = 0
+            dev_in.planes[0] = df.nv12
+            dev_in.planes[1] = df.nv12 + df.nv12_stride * df.height
+            dev_in.strides[0] = df.nv12_stride
+            dev_in.strides[1] = df.nv12_stride
+        else:
+            # Test strided/cropped YUV420p GPU staging kernel directly from DPB slot
+            dev_in.pix_fmt = 1
+            dev_in.planes[0] = df.y
+            dev_in.planes[1] = df.u
+            dev_in.planes[2] = df.v
+            dev_in.strides[0] = df.y_stride
+            dev_in.strides[1] = df.uv_stride
+            dev_in.strides[2] = df.uv_stride
+        op = ctypes.c_void_p()
+        ost = Cu264EncStats()
+        assert LIB.cu264_enc_encode_device(z_enc_crop, ctypes.byref(dev_in), 0, ctypes.byref(op), ctypes.byref(ost)) == 0
+        trans_crop.extend(ctypes.string_at(op.value, ost.bytes))
+    LIB.cu264_enc_destroy(z_enc_crop)
+    LIB.cu264_dec_destroy(z_dec)
+    z_crop_path = TMPD / "zero_copy_crop_640x360.h264"
+    z_crop_path.write_bytes(bytes(trans_crop))
+    z_crop_ff = decode_with_ffmpeg(z_crop_path, 640, 360)
+    z_crop_cu, _ = decode_with_cu264(z_crop_path, 640, 360)
+    assert len(z_crop_ff) == 24 and len(z_crop_cu) == 24 and all(np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]) and np.array_equal(a[2], b[2]) for a, b in zip(z_crop_ff, z_crop_cu))
+    trans_psnr = float(np.mean([psnr(r[0], o[0]) for r, o in zip(ref_crop_dec, z_crop_ff)]))
+    assert trans_psnr > 25.0, f"Low zero-copy transcode PSNR: {trans_psnr}"
+    print(f"[PASS] zero_copy_gpu_transcode (640x360 cropped NV12+I420): 24 frames BIT-EXACT decode, avg Y-PSNR={trans_psnr:.2f} dB!")
+
+    # 2. Tight true zero-copy 1280x720 NV12 -> exact match vs host NV12!
+    z_cfg_hd = Cu264EncConfig()
+    LIB.cu264_enc_config_default(ctypes.byref(z_cfg_hd), 1280, 720, 60, 4500)
+    z_enc_hd = LIB.cu264_enc_create(ctypes.byref(z_cfg_hd))
+    z_dec_hd = LIB.cu264_dec_create()
+    assert z_enc_hd and z_dec_hd
+
+    # Upload tight 1280x720 NV12 and BGRA/RGBA via libcuda.so.1 inside active Primary Context
+    cu = None
+    for cand in ("libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1"):
+        try:
+            cu = ctypes.CDLL(cand)
+            break
+        except OSError:
+            pass
+    assert cu is not None
+    cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+    cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
+    cu.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
+
+    # Exact parity check: tight 1280x720 GPU NV12 == host NV12
+    yy_hd, xx_hd = np.mgrid[0:720, 0:1280]
+    y_hd = ((xx_hd * 2 + yy_hd * 3) & 0xFF).astype(np.uint8)
+    uv_hd = np.full((360, 1280), 128, dtype=np.uint8)
+    uv_hd[:, 0::2] = 96
+    uv_hd[:, 1::2] = 160
+    d_y_hd, d_uv_hd = ctypes.c_uint64(), ctypes.c_uint64()
+    assert cu.cuMemAlloc_v2(ctypes.byref(d_y_hd), y_hd.nbytes) == 0
+    assert cu.cuMemAlloc_v2(ctypes.byref(d_uv_hd), uv_hd.nbytes) == 0
+    assert cu.cuMemcpyHtoD_v2(d_y_hd.value, y_hd.ctypes.data, y_hd.nbytes) == 0
+    assert cu.cuMemcpyHtoD_v2(d_uv_hd.value, uv_hd.ctypes.data, uv_hd.nbytes) == 0
+
+    op_d = ctypes.c_void_p()
+    ost_d = Cu264EncStats()
+    z_in_hd = Cu264DevInput()
+    z_in_hd.pix_fmt = 0
+    z_in_hd.planes[0] = d_y_hd.value
+    z_in_hd.planes[1] = d_uv_hd.value
+    z_in_hd.strides[0] = 1280
+    z_in_hd.strides[1] = 1280
+    assert LIB.cu264_enc_encode_device(z_enc_hd, ctypes.byref(z_in_hd), 0, ctypes.byref(op_d), ctypes.byref(ost_d)) == 0
+    bs_dev_hd = ctypes.string_at(op_d.value, ost_d.bytes)
+    LIB.cu264_enc_destroy(z_enc_hd)
+
+    h_enc_hd = LIB.cu264_enc_create(ctypes.byref(z_cfg_hd))
+    op_h = ctypes.c_void_p()
+    ost_h = Cu264EncStats()
+    assert LIB.cu264_enc_encode_nv12(h_enc_hd, y_hd.ctypes.data, 1280, uv_hd.ctypes.data, 1280, 0, ctypes.byref(op_h), ctypes.byref(ost_h)) == 0
+    bs_host_hd = ctypes.string_at(op_h.value, ost_h.bytes)
+    LIB.cu264_enc_destroy(h_enc_hd)
+    cu.cuMemFree_v2(d_y_hd.value)
+    cu.cuMemFree_v2(d_uv_hd.value)
+    assert bs_dev_hd == bs_host_hd, "Zero-copy tight 1280x720 NV12 differs from host NV12!"
+    print("[PASS] zero_copy_tight_nv12_720p: byte-exact identical bitstream vs host NV12!")
+
+    # 3. GPU BGRA & RGBA -> BT.601 NV12 staging verification (640x360 cropped + pitch stride!)
+    rw, rh = 640, 360
+    r_pitch = 640 * 4 + 64
+    rgb = np.zeros((rh, r_pitch // 4, 4), dtype=np.uint8)
+    rgb[:, :rw, 0] = np.clip((np.arange(rw)[None, :] * 255) // rw, 0, 255).astype(np.uint8)
+    rgb[:, :rw, 1] = np.clip((np.arange(rh)[:, None] * 255) // rh, 0, 255).astype(np.uint8)
+    rgb[:, :rw, 2] = 180
+    rgb[:, :rw, 3] = 255
+    for fmt_id, fmt_name in ((2, "BGRA"), (3, "RGBA")):
+        c_rgb = Cu264EncConfig()
+        LIB.cu264_enc_config_default(ctypes.byref(c_rgb), rw, rh, 30, 8000)
+        e_rgb = LIB.cu264_enc_create(ctypes.byref(c_rgb))
+        d_rgb = ctypes.c_uint64()
+        assert cu.cuMemAlloc_v2(ctypes.byref(d_rgb), rgb.nbytes) == 0
+        assert cu.cuMemcpyHtoD_v2(d_rgb.value, rgb.ctypes.data, rgb.nbytes) == 0
+        din = Cu264DevInput()
+        din.pix_fmt = fmt_id
+        din.planes[0] = d_rgb.value
+        din.strides[0] = r_pitch
+        op_r = ctypes.c_void_p()
+        ost_r = Cu264EncStats()
+        assert LIB.cu264_enc_encode_device(e_rgb, ctypes.byref(din), 0, ctypes.byref(op_r), ctypes.byref(ost_r)) == 0
+        out_r = TMPD / f"zero_copy_{fmt_name.lower()}.h264"
+        out_r.write_bytes(ctypes.string_at(op_r.value, ost_r.bytes))
+        LIB.cu264_enc_destroy(e_rgb)
+        cu.cuMemFree_v2(d_rgb.value)
+        dec_r = decode_with_ffmpeg(out_r, rw, rh)[0]
+        arr_crop = rgb[:, :rw, :]
+        R = arr_crop[:, :, 0 if fmt_id == 3 else 2].astype(np.int32)
+        G = arr_crop[:, :, 1].astype(np.int32)
+        B = arr_crop[:, :, 2 if fmt_id == 3 else 0].astype(np.int32)
+        exp_y = np.clip(((66 * R + 129 * G + 25 * B + 128) >> 8) + 16, 0, 255).astype(np.uint8)
+        y_p = psnr(exp_y, dec_r[0])
+        assert y_p > 38.0, f"{fmt_name} GPU conversion Y-PSNR too low: {y_p}"
+        print(f"[PASS] zero_copy_{fmt_name.lower()}_strided_crop (640x360, pitch={r_pitch}): decoded cleanly, Y-PSNR={y_p:.2f} dB!")
+    LIB.cu264_dec_destroy(z_dec_hd)
+
+    print("\n[ALL PASS] Milestone 2, Milestone 3, CLI Y4M/YUV420p & Zero-Copy GPU pipelines verified!")
 
 
 if __name__ == "__main__":

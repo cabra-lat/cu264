@@ -33,7 +33,7 @@ static void usage(const char *prog) {
         "            [--pix-fmt auto|nv12|yuv420p|i420|y4m] [--preset medium] [--profile baseline]\n"
         "            [--device N] [--no-deblock] [--no-halfpel] [--no-p-intra]\n"
         "  %s decode -i <in.h264|-> -o <out|-> [--nv12 | --y4m] [--fps 30] [--device N]\n"
-        "  %s bench [-w 1280] [-h 720] [-n 120] [--preset medium] [--profile baseline] [--device N]\n"
+        "  %s bench [-w 1280] [-h 720] [-n 120] [--preset medium] [--profile baseline] [--device N] [--zero-copy]\n"
         "\nPresets:  ultrafast, superfast, veryfast, faster, fast, medium (default), slow\n"
         "Profiles: baseline (Constrained Baseline, default)\n"
         "Input:    Raw NV12, YUV420p/I420, or YUV4MPEG2 (.y4m, auto-detected on files & stdin)\n",
@@ -144,7 +144,7 @@ static int cmd_probe(int argc, char **argv) {
     int cnt = cu264_device_count();
     int ok = cu264_probe_device(dev_id, name, (int)sizeof(name));
     if (ok) {
-        printf("cu264: READY (GPU: %s, 10 CUDA kernels loaded, visible GPUs: %d)\n",
+        printf("cu264: READY (GPU: %s, 12 CUDA kernels loaded, visible GPUs: %d)\n",
                name[0] ? name : "NVIDIA CUDA", cnt);
         return 0;
     }
@@ -506,8 +506,29 @@ static int cmd_decode(int argc, char **argv) {
     return rc_status;
 }
 
+static void fill_bench_frame(uint8_t *y_buf, uint8_t *uv_buf, int w, int h, int f, int n) {
+    size_t uv_sz = (size_t)w * h / 2;
+    for (int r = 0; r < h; r++) {
+        for (int c = 0; c < w; c++) {
+            y_buf[r * w + c] = (uint8_t)(((c + f * 3) ^ (r + f)) & 0xFF);
+        }
+    }
+    int bx = (f * 5) % (w - 160), by = (f * 3) % (h - 120);
+    if (f >= n / 2) {
+        for (int r = 0; r < 120; r++) {
+            for (int c = 0; c < 160; c++) {
+                y_buf[(by + r) * w + (bx + c)] = (uint8_t)(200 + ((r + c) & 31));
+            }
+        }
+    }
+    for (size_t i = 0; i < uv_sz; i += 2) {
+        uv_buf[i + 0] = (uint8_t)(100 + ((f + i) & 31));
+        uv_buf[i + 1] = (uint8_t)(140 - ((f + i) & 31));
+    }
+}
+
 static int cmd_bench(int argc, char **argv) {
-    int w = 1280, h = 720, n = 120, dev_id = -1;
+    int w = 1280, h = 720, n = 120, dev_id = -1, zero_copy = 0;
     const char *preset_name = "medium", *profile_name = "baseline";
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-w") && i + 1 < argc) w = atoi(argv[++i]);
@@ -516,6 +537,7 @@ static int cmd_bench(int argc, char **argv) {
         else if (!strcmp(argv[i], "--preset") && i + 1 < argc) preset_name = argv[++i];
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile_name = argv[++i];
         else if (!strcmp(argv[i], "--device") && i + 1 < argc) dev_id = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--zero-copy")) zero_copy = 1;
         else { fprintf(stderr, "Unknown bench option '%s'\n", argv[i]); usage(argv[0]); return 1; }
     }
     char gname[128] = {0};
@@ -540,52 +562,80 @@ static int cmd_bench(int argc, char **argv) {
     uint8_t *y_buf = (uint8_t *)malloc(y_sz);
     uint8_t *uv_buf = (uint8_t *)malloc(uv_sz);
 
+    void *seed_dec[3] = {NULL, NULL, NULL};
+    Cu264DecDevFrame seed_df[3];
+    if (zero_copy) {
+        Cu264EncConfig scfg;
+        cu264_enc_config_default(&scfg, w, h, 60, 20000);
+        scfg.device_id = dev_id;
+        void *senc = cu264_enc_create(&scfg);
+        if (!senc) { fprintf(stderr, "seed enc failed\n"); return 1; }
+        for (int k = 0; k < 3; k++) {
+            seed_dec[k] = cu264_dec_create_device(dev_id);
+            fill_bench_frame(y_buf, uv_buf, w, h, k * 2, 2);
+            const uint8_t *sau = NULL;
+            Cu264EncStats ses;
+            if (!seed_dec[k] || cu264_enc_encode_nv12(senc, y_buf, w, uv_buf, w, 1, &sau, &ses) != 0 ||
+                cu264_dec_decode_au_device(seed_dec[k], sau, ses.bytes, &seed_df[k]) != 1) {
+                fprintf(stderr, "zero-copy seed init failed\n"); return 1;
+            }
+        }
+        cu264_enc_destroy(senc);
+    }
+
     double egpu = 0.0, epack = 0.0, dparse = 0.0, dgpu = 0.0;
     size_t total_bytes = 0;
 
     for (int f = 0; f < n; f++) {
-        for (int r = 0; r < h; r++) {
-            for (int c = 0; c < w; c++) {
-                y_buf[r * w + c] = (uint8_t)(((c + f * 3) ^ (r + f)) & 0xFF);
-            }
-        }
-        int bx = (f * 5) % (w - 160), by = (f * 3) % (h - 120);
-        if (f >= n / 2) {
-            for (int r = 0; r < 120; r++) {
-                for (int c = 0; c < 160; c++) {
-                    y_buf[(by + r) * w + (bx + c)] = (uint8_t)(200 + ((r + c) & 31));
-                }
-            }
-        }
-        for (size_t i = 0; i < uv_sz; i += 2) {
-            uv_buf[i + 0] = (uint8_t)(100 + ((f + i) & 31));
-            uv_buf[i + 1] = (uint8_t)(140 - ((f + i) & 31));
-        }
-
         const uint8_t *au = NULL;
         Cu264EncStats es;
-        if (cu264_enc_encode_nv12(enc, y_buf, w, uv_buf, w, 0, &au, &es) != 0) {
-            fprintf(stderr, "encode failed %d\n", f); return 1;
-        }
-        Cu264DecFrame df;
-        if (cu264_dec_decode_au(dec, au, es.bytes, &df) != 1 || df.width != w || df.height != h) {
-            fprintf(stderr, "decode failed %d\n", f); return 1;
-        }
-        if (f >= 2) {
-            egpu += es.gpu_ms; epack += es.pack_ms;
-            dparse += df.parse_ms; dgpu += df.gpu_ms;
+        if (zero_copy) {
+            const Cu264DecDevFrame *sf = &seed_df[f % 3];
+            Cu264DevInput in;
+            memset(&in, 0, sizeof(in));
+            in.pix_fmt = CU264_FMT_NV12;
+            in.planes[0] = sf->nv12;
+            in.planes[1] = sf->nv12 + (uint64_t)sf->nv12_stride * (uint64_t)sf->height;
+            in.strides[0] = sf->nv12_stride;
+            in.strides[1] = sf->nv12_stride;
+            if (cu264_enc_encode_device(enc, &in, 0, &au, &es) != 0) {
+                fprintf(stderr, "zero-copy encode failed %d\n", f); return 1;
+            }
+            Cu264DecDevFrame df;
+            if (cu264_dec_decode_au_device(dec, au, es.bytes, &df) != 1 || df.width != w || df.height != h) {
+                fprintf(stderr, "zero-copy decode failed %d\n", f); return 1;
+            }
+            if (f >= 2) {
+                egpu += es.gpu_ms; epack += es.pack_ms;
+                dparse += df.parse_ms; dgpu += df.gpu_ms;
+            }
+        } else {
+            fill_bench_frame(y_buf, uv_buf, w, h, f, n);
+            if (cu264_enc_encode_nv12(enc, y_buf, w, uv_buf, w, 0, &au, &es) != 0) {
+                fprintf(stderr, "encode failed %d\n", f); return 1;
+            }
+            Cu264DecFrame df;
+            if (cu264_dec_decode_au(dec, au, es.bytes, &df) != 1 || df.width != w || df.height != h) {
+                fprintf(stderr, "decode failed %d\n", f); return 1;
+            }
+            if (f >= 2) {
+                egpu += es.gpu_ms; epack += es.pack_ms;
+                dparse += df.parse_ms; dgpu += df.gpu_ms;
+            }
         }
         total_bytes += (size_t)es.bytes;
     }
 
     int wn = (n > 2) ? (n - 2) : n;
-    printf("GPU: %s (%dx%d x %d frames, preset=%s, profile=%s)\n", gname, w, h, n, preset_name, profile_name);
+    printf("GPU: %s (%dx%d x %d frames, preset=%s, profile=%s%s)\n",
+           gname, w, h, n, preset_name, profile_name, zero_copy ? ", zero-copy" : "");
     printf("Encode v2: GPU=%.2fms + CAVLC=%.2fms = %.2fms/frame (%.1f FPS) | %.1f kbps\n",
            egpu / wn, epack / wn, (egpu + epack) / wn, 1000.0 * wn / (egpu + epack),
            (total_bytes * 8.0) / ((double)n / 60.0) / 1000.0);
     printf("Decode v1: Parse=%.2fms + GPU=%.2fms = %.2fms/frame (%.1f FPS)\n",
            dparse / wn, dgpu / wn, (dparse + dgpu) / wn, 1000.0 * wn / (dparse + dgpu));
 
+    for (int k = 0; k < 3; k++) if (seed_dec[k]) cu264_dec_destroy(seed_dec[k]);
     cu264_dec_destroy(dec);
     cu264_enc_destroy(enc);
     free(y_buf); free(uv_buf);

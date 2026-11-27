@@ -98,12 +98,24 @@ int cu264_load_cuda(void) {
     }
     g_cu264_cu.cuEventRecord = (pfn_cuEventRecord)dlsym(so, "cuEventRecord");
     g_cu264_cu.cuEventSynchronize = (pfn_cuEventSynchronize)dlsym(so, "cuEventSynchronize");
+    g_cu264_cu.cuStreamWaitEvent = (pfn_cuStreamWaitEvent)dlsym(so, "cuStreamWaitEvent");
     g_cu264_cu.has_events = (
         g_cu264_cu.cuEventCreate &&
         g_cu264_cu.cuEventDestroy_v2 &&
         g_cu264_cu.cuEventRecord &&
         g_cu264_cu.cuEventSynchronize
     ) ? 1 : 0;
+
+    g_cu264_cu.cuDevicePrimaryCtxRetain = (pfn_cuDevicePrimaryCtxRetain)dlsym(so, "cuDevicePrimaryCtxRetain");
+    g_cu264_cu.cuDevicePrimaryCtxRelease_v2 = (pfn_cuDevicePrimaryCtxRelease)dlsym(so, "cuDevicePrimaryCtxRelease_v2");
+    if (!g_cu264_cu.cuDevicePrimaryCtxRelease_v2) {
+        g_cu264_cu.cuDevicePrimaryCtxRelease_v2 = (pfn_cuDevicePrimaryCtxRelease)dlsym(so, "cuDevicePrimaryCtxRelease");
+    }
+    g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2 = (pfn_cuDevicePrimaryCtxSetFlags)dlsym(so, "cuDevicePrimaryCtxSetFlags_v2");
+    if (!g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2) {
+        g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2 = (pfn_cuDevicePrimaryCtxSetFlags)dlsym(so, "cuDevicePrimaryCtxSetFlags");
+    }
+    g_cu264_cu.has_primary_ctx = (g_cu264_cu.cuDevicePrimaryCtxRetain && g_cu264_cu.cuDevicePrimaryCtxRelease_v2) ? 1 : 0;
 
     if (g_cu264_cu.cuInit(0) != 0) return 0;
     int cnt = 0;
@@ -141,6 +153,38 @@ int cu264_resolve_device(int requested_id, CUdevice *out_dev) {
     return 0;
 }
 
+int cu264_ctx_acquire(CUdevice dev, CUcontext *out_ctx, int *out_is_primary) {
+    if (!out_ctx || !out_is_primary) return -1;
+    *out_ctx = NULL;
+    *out_is_primary = 0;
+    if (g_cu264_cu.has_primary_ctx) {
+        if (g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2) {
+            (void)g_cu264_cu.cuDevicePrimaryCtxSetFlags_v2(dev, CU264_CTX_BLOCKING_SYNC);
+        }
+        if (g_cu264_cu.cuDevicePrimaryCtxRetain(out_ctx, dev) == 0 && *out_ctx) {
+            if (g_cu264_cu.cuCtxSetCurrent(*out_ctx) == 0) {
+                *out_is_primary = 1;
+                return 0;
+            }
+            g_cu264_cu.cuDevicePrimaryCtxRelease_v2(dev);
+            *out_ctx = NULL;
+        }
+    }
+    if (g_cu264_cu.cuCtxCreate_v2(out_ctx, CU264_CTX_BLOCKING_SYNC, dev) == 0 && *out_ctx) {
+        return 0;
+    }
+    return -1;
+}
+
+void cu264_ctx_release(CUdevice dev, CUcontext ctx, int is_primary) {
+    if (!g_cu264_cu.ready || !ctx) return;
+    if (is_primary && g_cu264_cu.cuDevicePrimaryCtxRelease_v2) {
+        g_cu264_cu.cuDevicePrimaryCtxRelease_v2(dev);
+    } else {
+        g_cu264_cu.cuCtxDestroy_v2(ctx);
+    }
+}
+
 int cu264_probe_device(int device_id, char *device_name, int max_len) {
     CUdevice dev = 0;
     if (cu264_resolve_device(device_id, &dev) != 0) return 0;
@@ -149,7 +193,8 @@ int cu264_probe_device(int device_id, char *device_name, int max_len) {
         g_cu264_cu.cuDeviceGetName(device_name, max_len, dev);
     }
     CUcontext ctx = NULL;
-    if (g_cu264_cu.cuCtxCreate_v2(&ctx, CU264_CTX_BLOCKING_SYNC, dev) != 0 || !ctx) return 0;
+    int is_primary = 0;
+    if (cu264_ctx_acquire(dev, &ctx, &is_primary) != 0 || !ctx) return 0;
     CUmodule mod = NULL;
     int ok = 0;
     static const char *const k_names[] = {
@@ -159,6 +204,8 @@ int cu264_probe_device(int device_id, char *device_name, int max_len) {
         "k_p_intra_diag",
         "k_aq_resolve",
         "k_deblock_enc_diag",
+        "k_enc_stage_yuv",
+        "k_enc_stage_rgb32",
         "k_dec_inter_mb",
         "k_dec_intra_diag",
         "k_deblock_dec_diag",
@@ -176,7 +223,7 @@ int cu264_probe_device(int device_id, char *device_name, int max_len) {
         }
         g_cu264_cu.cuModuleUnload(mod);
     }
-    g_cu264_cu.cuCtxDestroy_v2(ctx);
+    cu264_ctx_release(dev, ctx, is_primary);
     return ok;
 }
 

@@ -3797,3 +3797,101 @@ extern "C" __global__ void k_pack_nv12(
     dst_uv[didx + 0] = src_u[sidx];
     dst_uv[didx + 1] = src_v[sidx];
 }
+
+/* ── Zero-Copy Encoder Staging Kernels (strided/cropped NV12, YUV420p, BGRA/RGBA) ── */
+extern "C" __global__ void k_enc_stage_yuv(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_u,
+    const uint8_t * __restrict__ src_v,
+    uint8_t * __restrict__ dst_y,
+    uint8_t * __restrict__ dst_uv,
+    int orig_w, int orig_h, int coded_w, int coded_h,
+    int s0, int s1, int s2, int is_i420
+) {
+    int cx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    int cy = (int)blockIdx.y * (int)blockDim.y + (int)threadIdx.y;
+    int cw = coded_w >> 1;
+    int ch = coded_h >> 1;
+    if (cx >= cw || cy >= ch) return;
+
+    int x0 = cx * 2;
+    int y0 = cy * 2;
+    int sx0 = (x0 < orig_w) ? x0 : (orig_w - 1);
+    int sx1 = (x0 + 1 < orig_w) ? (x0 + 1) : (orig_w - 1);
+    int sy0 = (y0 < orig_h) ? y0 : (orig_h - 1);
+    int sy1 = (y0 + 1 < orig_h) ? (y0 + 1) : (orig_h - 1);
+
+    const uint8_t *ry0 = src_y + (size_t)sy0 * s0;
+    const uint8_t *ry1 = src_y + (size_t)sy1 * s0;
+    uint8_t *dy0 = dst_y + (size_t)y0 * coded_w + x0;
+    uint8_t *dy1 = dy0 + coded_w;
+    dy0[0] = ry0[sx0];
+    dy0[1] = ry0[sx1];
+    dy1[0] = ry1[sx0];
+    dy1[1] = ry1[sx1];
+
+    int ow_c = (orig_w + 1) >> 1;
+    int oh_c = (orig_h + 1) >> 1;
+    int ux = (cx < ow_c) ? cx : (ow_c - 1);
+    int uy = (cy < oh_c) ? cy : (oh_c - 1);
+    uint8_t u, v;
+    if (is_i420) {
+        u = src_u[(size_t)uy * s1 + ux];
+        v = src_v[(size_t)uy * s2 + ux];
+    } else {
+        const uint8_t *uvr = src_u + (size_t)uy * s1 + ux * 2;
+        u = uvr[0];
+        v = uvr[1];
+    }
+    uint8_t *duv = dst_uv + ((size_t)cy * cw + cx) * 2;
+    duv[0] = u;
+    duv[1] = v;
+}
+
+extern "C" __global__ void k_enc_stage_rgb32(
+    const uint8_t * __restrict__ src_rgb,
+    uint8_t * __restrict__ dst_y,
+    uint8_t * __restrict__ dst_uv,
+    int orig_w, int orig_h, int coded_w, int coded_h,
+    int pitch, int is_rgba
+) {
+    int cx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    int cy = (int)blockIdx.y * (int)blockDim.y + (int)threadIdx.y;
+    int cw = coded_w >> 1;
+    int ch = coded_h >> 1;
+    if (cx >= cw || cy >= ch) return;
+
+    int x0 = cx * 2;
+    int y0 = cy * 2;
+    int sx0 = (x0 < orig_w) ? x0 : (orig_w - 1);
+    int sx1 = (x0 + 1 < orig_w) ? (x0 + 1) : (orig_w - 1);
+    int sy0 = (y0 < orig_h) ? y0 : (orig_h - 1);
+    int sy1 = (y0 + 1 < orig_h) ? (y0 + 1) : (orig_h - 1);
+
+    const uint8_t *p00 = src_rgb + (size_t)sy0 * pitch + sx0 * 4;
+    const uint8_t *p10 = src_rgb + (size_t)sy0 * pitch + sx1 * 4;
+    const uint8_t *p01 = src_rgb + (size_t)sy1 * pitch + sx0 * 4;
+    const uint8_t *p11 = src_rgb + (size_t)sy1 * pitch + sx1 * 4;
+
+    int r_idx = is_rgba ? 0 : 2;
+    int b_idx = is_rgba ? 2 : 0;
+
+    int r00 = p00[r_idx], g00 = p00[1], b00 = p00[b_idx];
+    int r10 = p10[r_idx], g10 = p10[1], b10 = p10[b_idx];
+    int r01 = p01[r_idx], g01 = p01[1], b01 = p01[b_idx];
+    int r11 = p11[r_idx], g11 = p11[1], b11 = p11[b_idx];
+
+    uint8_t *dy0 = dst_y + (size_t)y0 * coded_w + x0;
+    uint8_t *dy1 = dy0 + coded_w;
+    dy0[0] = (uint8_t)clampi(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16, 0, 255);
+    dy0[1] = (uint8_t)clampi(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16, 0, 255);
+    dy1[0] = (uint8_t)clampi(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16, 0, 255);
+    dy1[1] = (uint8_t)clampi(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16, 0, 255);
+
+    int ra = (r00 + r10 + r01 + r11 + 2) >> 2;
+    int ga = (g00 + g10 + g01 + g11 + 2) >> 2;
+    int ba = (b00 + b10 + b01 + b11 + 2) >> 2;
+    uint8_t *duv = dst_uv + ((size_t)cy * cw + cx) * 2;
+    duv[0] = (uint8_t)clampi(((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128, 0, 255);
+    duv[1] = (uint8_t)clampi(((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128, 0, 255);
+}

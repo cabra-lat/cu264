@@ -297,6 +297,7 @@ typedef struct {
 
     CUdevice   cu_dev;
     CUcontext  cu_ctx;
+    int        cu_is_primary;
     CUmodule   cu_mod;
     CUstream   stream;
     CUstream   cap_stream;
@@ -304,9 +305,11 @@ typedef struct {
     CUfunction fn_dec_intra;
     CUfunction fn_deblock;
     CUfunction fn_pack_nv12;
+    CUfunction fn_stage_yuv;
 
     DecDpbSlot dpb[17]; // 0..15 ref slots + 1 working/output slot
     int cur_slot;
+    int output_slot;
     int64_t pic_seq;
     int prev_ref_frame_num;
 
@@ -927,7 +930,7 @@ static void zero_mb_nz(Cu264DecCtx *d, int mb_x, int mb_y, uint8_t val) {
 }
 
 static int parse_and_launch_slice(
-    Cu264DecCtx *d, Cu264BitReader *br, int nal_ref_idc, int nal_type,
+    Cu264DecCtx *d, Cu264BitReader *br, int nal_ref_idc, int nal_type, int copy_to_host,
     int *out_is_idr, int *out_frame_num, double *out_parse_ms, double *out_gpu_ms
 ) {
     double t0 = cu264_mono_ms();
@@ -1456,39 +1459,56 @@ static int parse_and_launch_slice(
         }
     }
 
-    // Download reconstructed planar YUV + pack cropped NV12
-    size_t y_sz = (size_t)d->coded_w * d->coded_h;
-    size_t c_sz = (size_t)(d->coded_w >> 1) * (d->coded_h >> 1);
-    g_cu264_cu.cuMemcpyDtoHAsync_v2(d->h_out_y, rec_y, y_sz, d->stream);
-    g_cu264_cu.cuMemcpyDtoHAsync_v2(d->h_out_u, rec_u, c_sz, d->stream);
-    g_cu264_cu.cuMemcpyDtoHAsync_v2(d->h_out_v, rec_v, c_sz, d->stream);
-
+    // Pack cropped NV12 on GPU (+ optional host download)
     int cw_out = d->out_w >> 1, ch_out = d->out_h >> 1;
     int cstride = d->coded_w >> 1;
+    CUdeviceptr src_y_crop = rec_y + (size_t)d->crop_t * d->coded_w + d->crop_l;
     CUdeviceptr src_u_crop = rec_u + (size_t)(d->crop_t >> 1) * cstride + (d->crop_l >> 1);
     CUdeviceptr src_v_crop = rec_v + (size_t)(d->crop_t >> 1) * cstride + (d->crop_l >> 1);
     CUdeviceptr dst_uv = d->d_nv12_out + (size_t)d->out_w * d->out_h;
-    void *pack_args[6] = { &src_u_crop, &src_v_crop, &dst_uv, &cw_out, &ch_out, &cstride };
-    g_cu264_cu.cuLaunchKernel(
-        d->fn_pack_nv12,
-        (unsigned)((cw_out + 15) >> 4), (unsigned)((ch_out + 15) >> 4), 1,
-        16, 16, 1, 0, d->stream, pack_args, NULL
-    );
-    g_cu264_cu.cuMemcpyDtoHAsync_v2(
-        d->h_out_nv12 + (size_t)d->out_w * d->out_h, dst_uv, (size_t)d->out_w * ch_out, d->stream
-    );
-    g_cu264_cu.cuStreamSynchronize(d->stream);
 
-    // Copy cropped Y into h_out_nv12
-    for (int y = 0; y < d->out_h; y++) {
-        memcpy(
-            d->h_out_nv12 + (size_t)y * d->out_w,
-            d->h_out_y + (size_t)(d->crop_t + y) * d->coded_w + d->crop_l,
-            (size_t)d->out_w
+    if (copy_to_host) {
+        size_t y_sz = (size_t)d->coded_w * d->coded_h;
+        size_t c_sz = (size_t)(d->coded_w >> 1) * (d->coded_h >> 1);
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(d->h_out_y, rec_y, y_sz, d->stream);
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(d->h_out_u, rec_u, c_sz, d->stream);
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(d->h_out_v, rec_v, c_sz, d->stream);
+
+        void *pack_args[6] = { &src_u_crop, &src_v_crop, &dst_uv, &cw_out, &ch_out, &cstride };
+        g_cu264_cu.cuLaunchKernel(
+            d->fn_pack_nv12,
+            (unsigned)((cw_out + 15) >> 4), (unsigned)((ch_out + 15) >> 4), 1,
+            16, 16, 1, 0, d->stream, pack_args, NULL
         );
+        g_cu264_cu.cuMemcpyDtoHAsync_v2(
+            d->h_out_nv12 + (size_t)d->out_w * d->out_h, dst_uv, (size_t)d->out_w * ch_out, d->stream
+        );
+        g_cu264_cu.cuStreamSynchronize(d->stream);
+
+        for (int y = 0; y < d->out_h; y++) {
+            memcpy(
+                d->h_out_nv12 + (size_t)y * d->out_w,
+                d->h_out_y + (size_t)(d->crop_t + y) * d->coded_w + d->crop_l,
+                (size_t)d->out_w
+            );
+        }
+    } else {
+        int is_i420 = 1;
+        int ow = d->out_w, oh = d->out_h, ys = d->coded_w;
+        void *st_args[13] = {
+            &src_y_crop, &src_u_crop, &src_v_crop, &d->d_nv12_out, &dst_uv,
+            &ow, &oh, &ow, &oh, &ys, &cstride, &cstride, &is_i420
+        };
+        g_cu264_cu.cuLaunchKernel(
+            d->fn_stage_yuv,
+            (unsigned)((cw_out + 15) >> 4), (unsigned)((ch_out + 15) >> 4), 1,
+            16, 16, 1, 0, d->stream, st_args, NULL
+        );
+        g_cu264_cu.cuStreamSynchronize(d->stream);
     }
 
     // Update DPB reference state for this completed picture
+    d->output_slot = d->cur_slot;
     d->pic_seq++;
     d->dpb[d->cur_slot].occupied = 1;
     d->dpb[d->cur_slot].frame_num = frame_num;
@@ -1553,12 +1573,13 @@ void *cu264_dec_create_device(int device_id) {
     Cu264DecCtx *d = (Cu264DecCtx *)calloc(1, sizeof(Cu264DecCtx));
     if (!d) return NULL;
     d->cu_dev = dev;
-    if (g_cu264_cu.cuCtxCreate_v2(&d->cu_ctx, CU264_CTX_BLOCKING_SYNC, d->cu_dev) != 0) goto fail;
+    if (cu264_ctx_acquire(d->cu_dev, &d->cu_ctx, &d->cu_is_primary) != 0) goto fail;
     if (g_cu264_cu.cuModuleLoadData(&d->cu_mod, cu264_get_ptx()) != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_dec_inter, d->cu_mod, "k_dec_inter_mb") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_dec_intra, d->cu_mod, "k_dec_intra_diag") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_deblock, d->cu_mod, "k_deblock_dec_diag") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_pack_nv12, d->cu_mod, "k_pack_nv12") != 0) goto fail;
+    if (g_cu264_cu.cuModuleGetFunction(&d->fn_stage_yuv, d->cu_mod, "k_enc_stage_yuv") != 0) goto fail;
     if (g_cu264_cu.cuStreamCreate(&d->stream, 0) != 0) goto fail;
     if (g_cu264_cu.has_graphs) {
         if (g_cu264_cu.cuStreamCreate(&d->cap_stream, CU264_STREAM_NON_BLOCKING) != 0) d->cap_stream = NULL;
@@ -1575,9 +1596,13 @@ void *cu264_dec_create(void) {
     return cu264_dec_create_device(-1);
 }
 
-int cu264_dec_decode_au(void *dec, const uint8_t *annexb, int size, Cu264DecFrame *out_frame) {
+static int dec_decode_au_internal(
+    void *dec, const uint8_t *annexb, int size, int copy_to_host,
+    Cu264DecFrame *out_host, Cu264DecDevFrame *out_dev
+) {
     Cu264DecCtx *d = (Cu264DecCtx *)dec;
     if (!d || !annexb || size <= 0) return -1;
+    g_cu264_cu.cuCtxSetCurrent(d->cu_ctx);
 
     int produced = 0, is_idr = 0, frame_num = 0;
     double parse_ms = 0.0, gpu_ms = 0.0;
@@ -1625,7 +1650,7 @@ int cu264_dec_decode_au(void *dec, const uint8_t *annexb, int size, Cu264DecFram
             if (parse_pps(d, &br) < 0) return -1;
         } else if (nal_type == 5 || nal_type == 1) {
             double pm = 0.0, gm = 0.0;
-            int rc = parse_and_launch_slice(d, &br, nal_ref_idc, nal_type, &is_idr, &frame_num, &pm, &gm);
+            int rc = parse_and_launch_slice(d, &br, nal_ref_idc, nal_type, copy_to_host, &is_idr, &frame_num, &pm, &gm);
             if (rc < 0) return -1;
             if (rc > 0) {
                 produced = 1;
@@ -1635,22 +1660,47 @@ int cu264_dec_decode_au(void *dec, const uint8_t *annexb, int size, Cu264DecFram
         }
     }
 
-    if (produced && out_frame) {
+    if (produced && out_host) {
         int cstride = d->coded_w >> 1;
-        out_frame->y = d->h_out_y + (size_t)d->crop_t * d->coded_w + d->crop_l;
-        out_frame->u = d->h_out_u + (size_t)(d->crop_t >> 1) * cstride + (d->crop_l >> 1);
-        out_frame->v = d->h_out_v + (size_t)(d->crop_t >> 1) * cstride + (d->crop_l >> 1);
-        out_frame->nv12 = d->h_out_nv12;
-        out_frame->width = d->out_w;
-        out_frame->height = d->out_h;
-        out_frame->y_stride = d->coded_w;
-        out_frame->uv_stride = cstride;
-        out_frame->frame_num = frame_num;
-        out_frame->is_idr = is_idr;
-        out_frame->parse_ms = parse_ms;
-        out_frame->gpu_ms = gpu_ms;
+        out_host->y = d->h_out_y + (size_t)d->crop_t * d->coded_w + d->crop_l;
+        out_host->u = d->h_out_u + (size_t)(d->crop_t >> 1) * cstride + (d->crop_l >> 1);
+        out_host->v = d->h_out_v + (size_t)(d->crop_t >> 1) * cstride + (d->crop_l >> 1);
+        out_host->nv12 = d->h_out_nv12;
+        out_host->width = d->out_w;
+        out_host->height = d->out_h;
+        out_host->y_stride = d->coded_w;
+        out_host->uv_stride = cstride;
+        out_host->frame_num = frame_num;
+        out_host->is_idr = is_idr;
+        out_host->parse_ms = parse_ms;
+        out_host->gpu_ms = gpu_ms;
+    }
+    if (produced && out_dev) {
+        int cstride = d->coded_w >> 1;
+        const DecDpbSlot *sl = &d->dpb[d->output_slot];
+        out_dev->y = (uint64_t)(sl->d_y + (size_t)d->crop_t * d->coded_w + d->crop_l);
+        out_dev->u = (uint64_t)(sl->d_u + (size_t)(d->crop_t >> 1) * cstride + (d->crop_l >> 1));
+        out_dev->v = (uint64_t)(sl->d_v + (size_t)(d->crop_t >> 1) * cstride + (d->crop_l >> 1));
+        out_dev->nv12 = (uint64_t)d->d_nv12_out;
+        out_dev->width = d->out_w;
+        out_dev->height = d->out_h;
+        out_dev->y_stride = d->coded_w;
+        out_dev->uv_stride = cstride;
+        out_dev->nv12_stride = d->out_w;
+        out_dev->frame_num = frame_num;
+        out_dev->is_idr = is_idr;
+        out_dev->parse_ms = parse_ms;
+        out_dev->gpu_ms = gpu_ms;
     }
     return produced;
+}
+
+int cu264_dec_decode_au(void *dec, const uint8_t *annexb, int size, Cu264DecFrame *out_frame) {
+    return dec_decode_au_internal(dec, annexb, size, 1, out_frame, NULL);
+}
+
+int cu264_dec_decode_au_device(void *dec, const uint8_t *annexb, int size, Cu264DecDevFrame *out_frame) {
+    return dec_decode_au_internal(dec, annexb, size, 0, NULL, out_frame);
 }
 
 void cu264_dec_destroy(void *dec) {
@@ -1667,7 +1717,7 @@ void cu264_dec_destroy(void *dec) {
         if (d->cap_stream) g_cu264_cu.cuStreamDestroy_v2(d->cap_stream);
         if (d->stream) g_cu264_cu.cuStreamDestroy_v2(d->stream);
         if (d->cu_mod) g_cu264_cu.cuModuleUnload(d->cu_mod);
-        if (d->cu_ctx) g_cu264_cu.cuCtxDestroy_v2(d->cu_ctx);
+        if (d->cu_ctx) cu264_ctx_release(d->cu_dev, d->cu_ctx, d->cu_is_primary);
     }
     free(d);
 }

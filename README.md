@@ -11,6 +11,7 @@ Instead of linking against `libcudart` or shipping a heavyweight SDK, `cu264` em
 ## Highlights
 
 - **60+ FPS up to 1080p on entry-level Maxwell (`sm_50`, 384 cores):** On a GeForce 940MX, default `medium` runs at **199.4 FPS @ 360p**, **102.6 FPS @ 540p**, and **63.5–68.1 FPS @ 720p** (**122.9–131.6 FPS** decode), while `superfast` / `ultrafast` reach **144.8–175.3 FPS @ 720p** and **76.3–85.9 FPS @ 1080p** (**80.4–115.1 FPS** decode).
+- **Zero-Copy GPU Pipeline & Format Conversion (`CUdeviceptr`):** `cu264_enc_encode_device` reads tight GPU `NV12` buffers in-place with zero copies or converts/crops strided GPU `NV12`, `YUV420P`, `BGRA`, and `RGBA` in VRAM; `cu264_dec_decode_au_device` keeps decoded DPB planes + cropped tight `NV12` on GPU via shared CUDA Primary Context (`cuDevicePrimaryCtxRetain`). Under `--zero-copy`, `1080p` GPU-to-GPU encodes at **82.0 FPS (`superfast`) / 97.5 FPS (`ultrafast`)** with **86.1 / 142.2 FPS** decode.
 - **x264-Style Presets & Profile Support:** `--preset ultrafast|superfast|veryfast|faster|fast|medium|slow` and `--profile baseline` (H.264 Constrained Baseline `profile_idc = 66`), exposed via CLI and C API (`cu264_enc_config_preset`, `cu264_enc_config_profile`).
 - **Bit-exact Decoder v1 (`max_diff Y=0, U=0, V=0` vs `ffmpeg`):** Multi-reference DPB (`max_num_ref_frames` up to 16 + reordering + sliding-window marking), `I_16x16` (`V/H/DC/Plane`), all 9 `I_4x4` directional modes, `I_PCM`, `P_Skip`, `P_16x16`, `P_16x8`, `P_8x16`, `P_8x8` (`8x8/8x4/4x8/4x4`), arbitrary SPS frame cropping, and shared ITU-T Sec. 8.7 deblocking.
 - **Encoder v2:** Coarse-to-fine SIMD `vabsdiff4` ME with temporal spatial-median MV prediction (`d_prev_meta`), **64-thread cooperative 6-tap Wiener half-pel & quarter-pel luma + 1/8-pel chroma ME/MC**, **`P_16x8` / `P_8x16` SATD motion partitioning**, **`I_4x4` 9-mode + `I_16x16` (`V/H/DC/Plane`) Intra coding** (`I_16x16` Intra fallback in P-frames), Variance AQ (`mb_qp_delta`), JVT-B118 DCT thresholding, parallel 32-thread/MB skewed-wavefront deblocking overlapped with asynchronous `d2h_stream` CAVLC packing, smoothed ABR rate control (`QP 10..51`), and **automatic Annex A Table A-1 `level_idc`** (`1.0`–`5.2`).
@@ -112,25 +113,29 @@ Measured end-to-end on **Intel Core i5-7200U (4 logical CPUs @ 2.50 GHz) + GeFor
 
 ---
 
-## Architecture & Parallelism (10 CUDA Kernels)
+## Architecture & Parallelism (12 CUDA Kernels)
 
 ```
-  NV12 Frame ──► [Pinned Host Staging] ──► CUDA Compute (sm_50 PTX via CUDA Graph)
-                                             ├── k_pframe_me        (Coarse+Fine, Qpel SATD, P_16x8/8x16, Temporal PMV, P-Intra)
-                                             ├── k_pframe_encode_mb (Shared Qpel MC, 4x4 DCT/Quant/IDCT, AQ, JVT-B118)
-                                             ├── k_iframe_diag      (Knight wavefront I_16x16 V/H/DC/Plane + 9 I_4x4 modes)
-                                             ├── k_p_intra_diag     (I_16x16 V/H/DC/Plane Intra fallback inside P-frames)
-                                             ├── k_aq_resolve       (Effective MB QP propagation for deblocking)
-                                             └── k_deblock_enc_diag (Skewed wavefront 32T/MB ITU-T Sec. 8.7 filter)
-                                                    │
-                                                    ▼
-                                            CPU CAVLC Annex-B Pack ──► .h264 (Annex A level_idc 1.0..5.2)
+  Host NV12/YUV420p ──► [Pinned Staging] ─┐
+  GPU CUdeviceptr   ──► [Direct 0-Copy or k_enc_stage_yuv / k_enc_stage_rgb32 (NV12/I420/BGRA/RGBA)]
+                                          ▼
+                               CUDA Compute (sm_50 PTX via CUDA Graph, Primary Context)
+                               ├── k_pframe_me        (Coarse+Fine, Qpel SATD, P_16x8/8x16, Temporal PMV, P-Intra)
+                               ├── k_pframe_encode_mb (Shared Qpel MC, 4x4 DCT/Quant/IDCT, AQ, JVT-B118)
+                               ├── k_iframe_diag      (Skewed wavefront I_16x16 V/H/DC/Plane + 9 I_4x4 modes)
+                               ├── k_p_intra_diag     (I_16x16 V/H/DC/Plane Intra fallback inside P-frames)
+                               ├── k_aq_resolve       (Effective MB QP propagation for deblocking)
+                               └── k_deblock_enc_diag (Skewed wavefront 32T/MB ITU-T Sec. 8.7 filter)
+                                      │
+                                      ▼
+                              CPU CAVLC Annex-B Pack ──► .h264 (Annex A level_idc 1.0..5.2)
 
   .h264 AU  ──► CPU RBSP + Slice + CAVLC Parser ──► CUDA Compute (sm_50 PTX via Per-DPB CUDA Graphs)
                                                       ├── k_dec_inter_mb     (Multi-ref DPB, up to 4x4 sub-MBs, Qpel MC)
                                                       ├── k_dec_intra_diag   (Skewed wavefront I_16x16 + 9 I_4x4 modes + I_PCM)
                                                       ├── k_deblock_dec_diag (Skewed wavefront 32T/MB ITU-T Sec. 8.7 filter)
-                                                      └── k_pack_nv12        (Planar YUV420p -> cropped tight NV12)
+                                                      ├── k_pack_nv12        (Host output: planar YUV420p -> cropped tight NV12)
+                                                      └── k_enc_stage_yuv    (Device output: GPU cropped tight NV12, 0 D2H copy)
 ```
 
 ### Skewed Wavefront (`step = mb_x + 2 * mb_y`) + CUDA Graphs
@@ -146,6 +151,9 @@ All conformance tests verify 0 `ffmpeg` decode errors and exact pixel equality (
 - `cu264_self_deblock`, `cu264_self_nodeblock`, `cu264_self_ultrafast`, `cu264_self_superfast` (`1280×720`, 120 frames each)
 - `yuv420p_vs_nv12_crop_640x360` (planar `YUV420p` matches `NV12` byte-for-byte on non-multiple-of-16 cropped frames)
 - `cli_y4m_stdin_stdout_pipe` (`ffmpeg` Y4M -> `cu264 encode -i - -o -` -> `cu264 decode -i - -o - --y4m` -> `ffmpeg`, bit-exact)
+- `zero_copy_gpu_transcode` (`640×360` cropped NV12 + YUV420p GPU DPB transcode via `cu264_dec_decode_au_device` -> `cu264_enc_encode_device`, 24 frames bit-exact decode)
+- `zero_copy_tight_nv12_720p` (`1280×720` in-place `CUdeviceptr` NV12 produces byte-exact identical bitstream vs host `cu264_enc_encode_nv12`)
+- `zero_copy_bgra_strided_crop` & `zero_copy_rgba_strided_crop` (`640×360`, pitch `2624`, GPU BT.601 studio swing staging)
 - `libx264_baseline_720p_refs3_deblock` (`1280×720`, 24 frames, `refs=3`, deblocking ON, `P_16x8`/`P_8x16`/`P_8x8`/`I_4x4`/`I_16x16`/`P_Skip`)
 - `libx264_baseline_640x360_crop_nodeblock` (`640×360` cropped from `368`, 24 frames, `refs=1`, deblocking OFF)
 - `libx264_baseline_640x360_crop_refs3_deblock` (`640×360` cropped from `368`, 24 frames, `refs=3`, deblocking ON)
@@ -172,9 +180,11 @@ ffmpeg -i input.mp4 -pix_fmt yuv420p -f yuv4mpegpipe - | \
 # Decode to Y4M or raw NV12 / YUV420p via files or pipes
 ./cu264 decode -i out.h264 -o - --y4m --fps 60 > decoded.y4m
 
-# Run encode + decode benchmark (e.g. 1280x720 medium, or 1920x1080 superfast)
+# Run encode + decode benchmark (e.g. 1280x720 medium, or GPU-to-GPU 1080p zero-copy)
 ./cu264 bench -w 1280 -h 720 -n 120 --preset medium
 ./cu264 bench -w 1920 -h 1080 -n 90 --preset superfast
+./cu264 bench -w 1920 -h 1080 -n 90 --preset superfast --zero-copy
+./cu264 bench -w 1920 -h 1080 -n 90 --preset ultrafast --zero-copy
 
 # Encode raw NV12 or YUV420p/I420 with explicit x264-style preset & profile
 ./cu264 encode -i in.yuv -o out.h264 -w 1920 -h 1080 --fps 60 --pix-fmt yuv420p --preset ultrafast --profile baseline
@@ -242,12 +252,21 @@ void *enc = cu264_enc_create(&cfg);
 
 const uint8_t *nal = NULL;
 Cu264EncStats stats;
-/* Accepts both NV12 (`cu264_enc_encode_nv12`) and planar YUV420p (`cu264_enc_encode_yuv420p`): */
+/* Host APIs: NV12 (`cu264_enc_encode_nv12`) and planar YUV420p (`cu264_enc_encode_yuv420p`): */
 cu264_enc_encode_nv12(enc, y_ptr, y_stride, uv_ptr, uv_stride, 0, &nal, &stats);
+
+/* Zero-copy CUDA device API (`Cu264DevInput` accepts NV12, YUV420P, BGRA, RGBA on Primary Context): */
+Cu264DevInput dev_in = {
+    .pix_fmt = CU264_FMT_BGRA,
+    .planes = { (uint64_t)d_bgra, 0, 0 },
+    .strides = { pitch_bytes, 0, 0 },
+    .cuda_stream = caller_stream, /* optional CUstream dependency; synced GPU-side via cuStreamWaitEvent */
+};
+cu264_enc_encode_device(enc, &dev_in, 0, &nal, &stats);
 cu264_enc_destroy(enc);
 ```
 
-See [include/cu264.h](include/cu264.h) for both Encoder and Decoder APIs (`cu264_dec_create`, `cu264_dec_decode_au`, `cu264_dec_destroy`), and [CONTRIBUTING.md](CONTRIBUTING.md) if you want to help with persistent wavefront kernels, zero-copy `CUdeviceptr` staging, or GStreamer/OBS/FFmpeg plugins.
+See [include/cu264.h](include/cu264.h) for both host (`cu264_dec_decode_au`) and zero-copy GPU (`cu264_dec_decode_au_device` -> `Cu264DecDevFrame`) decoder APIs, and [CONTRIBUTING.md](CONTRIBUTING.md) if you want to help with persistent wavefront kernels or GStreamer/OBS/FFmpeg plugins.
 
 ## License
 

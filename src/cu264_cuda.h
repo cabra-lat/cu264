@@ -75,12 +75,17 @@ typedef CUresult (*pfn_cuEventCreate)(CUevent *, unsigned int);
 typedef CUresult (*pfn_cuEventDestroy)(CUevent);
 typedef CUresult (*pfn_cuEventRecord)(CUevent, CUstream);
 typedef CUresult (*pfn_cuEventSynchronize)(CUevent);
+typedef CUresult (*pfn_cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
+typedef CUresult (*pfn_cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
+typedef CUresult (*pfn_cuDevicePrimaryCtxRelease)(CUdevice);
+typedef CUresult (*pfn_cuDevicePrimaryCtxSetFlags)(CUdevice, unsigned int);
 
 typedef struct {
     void *so;
     int ready;
     int has_graphs;
     int has_events;
+    int has_primary_ctx;
     pfn_cuInit cuInit;
     pfn_cuDeviceGetCount cuDeviceGetCount;
     pfn_cuDeviceGet cuDeviceGet;
@@ -114,12 +119,18 @@ typedef struct {
     pfn_cuEventDestroy cuEventDestroy_v2;
     pfn_cuEventRecord cuEventRecord;
     pfn_cuEventSynchronize cuEventSynchronize;
+    pfn_cuStreamWaitEvent cuStreamWaitEvent;
+    pfn_cuDevicePrimaryCtxRetain cuDevicePrimaryCtxRetain;
+    pfn_cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease_v2;
+    pfn_cuDevicePrimaryCtxSetFlags cuDevicePrimaryCtxSetFlags_v2;
 } Cu264CudaApi;
 
 extern Cu264CudaApi g_cu264_cu;
 
 int cu264_load_cuda(void);
 int cu264_resolve_device(int requested_id, CUdevice *out_dev);
+int cu264_ctx_acquire(CUdevice dev, CUcontext *out_ctx, int *out_is_primary);
+void cu264_ctx_release(CUdevice dev, CUcontext ctx, int is_primary);
 const char *cu264_get_ptx(void);
 double cu264_mono_ms(void);
 
