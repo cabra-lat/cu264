@@ -19,7 +19,7 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base \
             libavcodec-dev libavutil-dev \
-            libobs-dev \
+            libobs-dev xvfb xauth \
             cmake pkg-config gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
             python3-pip python3-numpy python3-pytest python3-setuptools python3-wheel
 
@@ -95,7 +95,7 @@ jobs:
           ! ldd plugins/obs/obs-cu264.so | grep -q "libcu264\.so"
           gcc -O2 -Wall -Wextra -Werror -I/usr/include/obs \
             tests/test_obs_real.c -lobs -o /tmp/test_obs_real
-          /tmp/test_obs_real ./plugins/obs/obs-cu264.so
+          xvfb-run -a -s "-screen 0 1280x720x24" /tmp/test_obs_real ./plugins/obs/obs-cu264.so
 
           make -C plugins/ffmpeg
           gcc -O2 -Wall -Wextra -Werror -Iplugins/ffmpeg -Iinclude $(pkg-config --cflags libavcodec libavutil) \

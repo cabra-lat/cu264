@@ -85,6 +85,8 @@ Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu2
   ```bash
   gcc -O2 -Wall -Wextra -Werror -I/usr/include/obs tests/test_obs_real.c -lobs -o /tmp/test_obs_real
   /tmp/test_obs_real ./plugins/obs/obs-cu264.so
+  # On headless Linux without DISPLAY/WAYLAND_DISPLAY:
+  # xvfb-run -a -s "-screen 0 1280x720x24" /tmp/test_obs_real ./plugins/obs/obs-cu264.so
   ```
 - **Standalone GPU encode/update/extradata/decode roundtrip harness:**
   ```bash
