@@ -1,6 +1,7 @@
 /*
  * cu264 CUDA H.264 Constrained Baseline Encoder v2
  * Supports: 6-tap Half-Pel ME/MC, Intra I_16x16 inside P-frames, ITU-T Deblocking, CBR Rate Control
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

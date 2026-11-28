@@ -1,3 +1,5 @@
+# Copyright (C) 2026 cabra-lat
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Low-level ctypes bindings and shared library discovery for libcu264."""
 
 from __future__ import annotations

@@ -1,5 +1,6 @@
 /*
  * Standalone FFmpeg AVFrame/AVPacket <-> cu264 C bridge implementation
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

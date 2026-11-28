@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 cabra-lat
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Tests for the cu264 Python bindings (Host NumPy + Zero-Copy GPU + __cuda_array_interface__ + __dlpack__)."""
 
 from __future__ import annotations

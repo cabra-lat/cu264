@@ -30,6 +30,7 @@ jobs:
           test -f libcu264.a
           test -x cu264
           ./cu264 --help >/dev/null
+          ./cu264 --version | grep -q "License GPLv2+"
 
       - name: Verify C11 strict compilation, CMake, pkg-config & CAVLC tables
         run: |
@@ -77,9 +78,10 @@ jobs:
         run: |
           CU264_CPU_ONLY=1 PYTHONPATH=bindings/python python3 tests/test_python_bindings.py
           mkdir -p bindings/python/cu264/_lib
-          cp -P libcu264.so* include/cu264.h bindings/python/cu264/_lib/
+          cp -P libcu264.so* include/cu264.h LICENSE bindings/python/cu264/_lib/
           python3 -m pip wheel --no-deps --no-build-isolation ./bindings/python -w /tmp/wheels
           python3 -m wheel tags --platform-tag manylinux_2_28_x86_64 --remove /tmp/wheels/*.whl
+          python3 -c "import glob, zipfile; w = glob.glob('/tmp/wheels/*-manylinux_2_28_x86_64.whl')[0]; names = zipfile.ZipFile(w).namelist(); assert any(n.endswith('LICENSE') for n in names), names"
           ls -la /tmp/wheels/*-manylinux_2_28_x86_64.whl
           python3 -m pip install --break-system-packages --no-deps --force-reinstall /tmp/wheels/*.whl
           (cd /tmp && python3 -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Linux wheel loaded OK:', cu264.__file__)")
@@ -141,6 +143,7 @@ jobs:
           if not exist stage\lib\cu264.lib exit /b 1
           if not exist stage\lib\cu264_static.lib exit /b 1
           stage\bin\cu264.exe --help || exit /b 1
+          stage\bin\cu264.exe --version | findstr /C:"GPLv2+" || exit /b 1
           echo #include ^<cu264.h^> > link_test.c
           echo int main(void) { Cu264EncConfig c; cu264_enc_config_default(^&c, 1280, 720, 60, 4500); return c.width == 1280 ? 0 : 1; } >> link_test.c
           cl /nologo /std:c11 /W4 /WX /MD link_test.c /Istage\include stage\lib\cu264_static.lib /link /OUT:link_static.exe || exit /b 1
@@ -152,6 +155,7 @@ jobs:
           if not exist bindings\python\cu264\_lib mkdir bindings\python\cu264\_lib
           copy /Y stage\bin\cu264.dll bindings\python\cu264\_lib\ || exit /b 1
           copy /Y include\cu264.h bindings\python\cu264\_lib\ || exit /b 1
+          copy /Y LICENSE bindings\python\cu264\_lib\ || exit /b 1
           python -m pip wheel --no-deps --no-build-isolation .\bindings\python -w dist_wheels || exit /b 1
           python -c "import glob, subprocess, sys; whls = sorted(glob.glob('dist_wheels/*.whl')); assert whls; subprocess.check_call([sys.executable, '-m', 'wheel', 'tags', '--platform-tag', 'win_amd64', '--remove'] + whls); tagged = sorted(glob.glob('dist_wheels/*-win_amd64.whl')); assert tagged; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', '--force-reinstall'] + tagged)" || exit /b 1
           pushd stage && python -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Windows wheel loaded OK:', cu264.__file__)" && popd || exit /b 1

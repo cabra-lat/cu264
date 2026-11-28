@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 cabra-lat
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
 Livestreaming frametime stability & CBR rate-control benchmark for cu264.

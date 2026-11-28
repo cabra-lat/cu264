@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 cabra-lat
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Matched-bitrate quality benchmark: cu264 vs libx264 (Baseline) using ffmpeg's
 psnr / ssim / xpsnr filters on a complex synthetic clip (noisy mandelbrot zoom

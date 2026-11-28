@@ -4,6 +4,7 @@
  * decodes EVERY AVPacket with BOTH libavcodec (FFmpeg H.264 decoder) and cu264_ff_decode_avpacket,
  * and asserts exact pixel-for-pixel equality (max_diff == 0).
  *
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

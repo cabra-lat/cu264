@@ -3,6 +3,7 @@
  * Drop into FFmpeg's `libavcodec/libcu264.c` or compile against an FFmpeg internal build tree.
  * For stock distribution FFmpeg without recompiling FFmpeg, use `cu264_avcodec_bridge.h/.c`.
  *
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

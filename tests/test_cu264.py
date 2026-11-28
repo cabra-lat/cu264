@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 cabra-lat
+# SPDX-License-Identifier: GPL-2.0-or-later
 """
 Milestone 2 & Milestone 3 Conformance & Bit-Exactness Verification Suite for cu264:
   1. cu264 Encoder v2 (half-pel + P-intra + deblocking ON) -> ffmpeg -v error decode + zero-drift PSNR

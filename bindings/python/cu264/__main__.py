@@ -1,3 +1,5 @@
+# Copyright (C) 2026 cabra-lat
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Diagnostic entrypoint: python -m cu264"""
 
 from __future__ import annotations

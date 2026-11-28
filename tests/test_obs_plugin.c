@@ -4,6 +4,7 @@
  * (defaults, properties, get_video_info, create, NV12 + I420 encode, dynamic update, extra_data, destroy),
  * and verifies output Annex-B bitstream decode parity via libcu264 decoder.
  *
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

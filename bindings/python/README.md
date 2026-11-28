@@ -1,7 +1,7 @@
 # Python bindings for cu264 (README packaged on PyPI / wheels)
 # cu264 — Python Bindings
 
-Zero-dependency (beyond `numpy`) ctypes & GPU zero-copy Python bindings for [`libcu264`](https://github.com/cabralat/cu264).
+Zero-dependency (beyond `numpy`) ctypes & GPU zero-copy Python bindings for [`libcu264`](https://github.com/cabra-lat/cu264).
 
 ## Quick Install
 

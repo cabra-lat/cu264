@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 cabra-lat
+# SPDX-License-Identifier: GPL-2.0-or-later
 """
 Compiles `src/cu264_kernels.cu` to PTX via NVRTC (`compute_50` / Maxwell sm_50),
 patches PTX ISA `.version 7.8 -> 7.4` for NVIDIA driver R470 compatibility,

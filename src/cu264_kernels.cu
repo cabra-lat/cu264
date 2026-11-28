@@ -9,6 +9,7 @@
  *                 (I_16x16 V/H/DC/Plane, all 9 I_4x4 modes, I_PCM, Chroma DC/H/V/Plane),
  *                 k_deblock_dec_diag, k_pack_nv12
  *
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

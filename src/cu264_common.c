@@ -1,5 +1,6 @@
 /*
  * Shared CUDA Driver API loader & hardware probe for cu264.
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

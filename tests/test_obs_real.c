@@ -6,6 +6,7 @@
  * obs_enum_encoder_types / obs_encoder_get_display_name / obs_get_encoder_caps /
  * obs_encoder_defaults / obs_get_encoder_properties -> obs_shutdown.
  *
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

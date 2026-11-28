@@ -1,5 +1,6 @@
 /*
  * Shared ITU-T H.264 CAVLC VLC tables, Zig-Zag scan, & CBP tables for cu264.
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

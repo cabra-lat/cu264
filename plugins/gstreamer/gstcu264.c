@@ -1,5 +1,6 @@
 /*
  * GStreamer 1.0 plugin for cu264 (elements: cu264enc, cu264dec)
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

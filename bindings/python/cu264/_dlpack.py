@@ -1,3 +1,5 @@
+# Copyright (C) 2026 cabra-lat
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Zero-copy GPU tensor extraction for __cuda_array_interface__ and __dlpack__."""
 
 from __future__ import annotations

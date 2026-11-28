@@ -63,6 +63,7 @@ jobs:
           cp LICENSE README.md "$STAGE/"
           cp docs/*.md "$STAGE/docs/"
           "$STAGE/bin/cu264" --help >/dev/null
+          "$STAGE/bin/cu264" --version | grep -q "License GPLv2+"
           ! ldd "$STAGE/plugins/libgstcu264.so" | grep -qE "not found|libcu264\.so"
           ! ldd "$STAGE/plugins/obs-cu264.so" | grep -qE "not found|libcu264\.so"
           python3 -c "import ctypes; ctypes.CDLL('$PWD/$STAGE/plugins/libgstcu264.so')"
@@ -73,7 +74,7 @@ jobs:
         run: |
           python3 -m build --sdist --outdir dist-release ./bindings/python
           mkdir -p bindings/python/cu264/_lib
-          cp -P libcu264.so* include/cu264.h bindings/python/cu264/_lib/
+          cp -P libcu264.so* include/cu264.h LICENSE bindings/python/cu264/_lib/
           python3 -m pip wheel --no-deps --no-build-isolation ./bindings/python -w dist-wheels
           python3 -m wheel tags --platform-tag manylinux_2_28_x86_64 --remove dist-wheels/*.whl
           cp dist-wheels/*-manylinux_2_28_x86_64.whl dist-release/
@@ -120,6 +121,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "bindings\python\cu264\_lib" | Out-Null
           Copy-Item stage\bin\cu264.dll "bindings\python\cu264\_lib\"
           Copy-Item include\cu264.h "bindings\python\cu264\_lib\"
+          Copy-Item LICENSE "bindings\python\cu264\_lib\"
           python -m pip wheel --no-deps --no-build-isolation .\bindings\python -w dist-wheels
           $whls = @(Get-ChildItem dist-wheels\*.whl | ForEach-Object FullName)
           python -m wheel tags --platform-tag win_amd64 --remove @whls

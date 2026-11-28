@@ -6,6 +6,7 @@
  * without hardware NVENC/NVDEC silicon (e.g. GeForce 940MX, MX150, GT 1030) can
  * encode and decode compliant H.264 streams with zero CUDA Toolkit dependencies.
  *
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -13,6 +14,10 @@
 #define CU264_H
 
 #include <stdint.h>
+
+#ifndef CU264_VERSION
+#define CU264_VERSION "0.2.3"
+#endif
 
 #ifndef CU264_API
 #  if defined(_WIN32) || defined(__CYGWIN__)

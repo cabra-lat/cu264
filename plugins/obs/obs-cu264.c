@@ -1,6 +1,7 @@
 /*
  * OBS Studio Encoder Plugin for cu264 (encoder id: "cu264_h264")
  * Supports NV12 and I420 inputs, dynamic CBR bitrate updates, and Annex-B keyframe extraction.
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

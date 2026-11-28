@@ -1,5 +1,6 @@
 /*
  * cu264 CLI tool: probe | encode | decode | bench
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -29,6 +30,17 @@ enum {
     PIX_Y4M = 3
 };
 
+static void print_version(void) {
+    printf(
+        "cu264 %s\n"
+        "Copyright (C) 2026 cabra-lat\n"
+        "License GPLv2+: GNU GPL version 2 or later <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>.\n"
+        "This is free software; you are free to change and redistribute it.\n"
+        "There is NO WARRANTY, to the extent permitted by law.\n"
+        "Source: https://github.com/cabra-lat/cu264\n",
+        CU264_VERSION);
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage:\n"
@@ -39,10 +51,12 @@ static void usage(const char *prog) {
         "  %s decode -i <in.h264|-> -o <out|-> [--nv12 | --y4m] [--fps 30] [--device N]\n"
         "  %s bench [-w 1280] [-h 720] [-n 120] [--fps 60] [--bitrate 5000]\n"
         "           [--preset medium] [--profile baseline] [--device N] [--zero-copy] [--pacing]\n"
+        "  %s --version | --help\n"
         "\nPresets:  ultrafast, superfast, veryfast, faster, fast, medium (default), slow\n"
         "Profiles: baseline (Constrained Baseline, default)\n"
-        "Input:    Raw NV12, YUV420p/I420, or YUV4MPEG2 (.y4m, auto-detected on files & stdin)\n",
-        prog, prog, prog, prog);
+        "Input:    Raw NV12, YUV420p/I420, or YUV4MPEG2 (.y4m, auto-detected on files & stdin)\n"
+        "License GPLv2+: GNU GPL version 2 or later; NO WARRANTY <https://github.com/cabra-lat/cu264>.\n",
+        prog, prog, prog, prog, prog);
 }
 
 /* Read exact n bytes (looping across pipe chunks). Returns 1=ok, 0=clean EOF before any byte, -1=truncated/error. */
@@ -746,6 +760,10 @@ int main(int argc, char **argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     if (argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
         usage(argv[0]);
+        return 0;
+    }
+    if (argc == 2 && (!strcmp(argv[1], "-V") || !strcmp(argv[1], "--version"))) {
+        print_version();
         return 0;
     }
     if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);

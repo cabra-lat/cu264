@@ -3,6 +3,7 @@
  * Parses Annex-B NAL/SPS/PPS/Slices/CAVLC on CPU & reconstructs on CUDA GPU
  * Supports: I_4x4, I_16x16, I_PCM, P_Skip, P_16x16/16x8/8x16/8x8/8x4/4x8/4x4,
  *           6-tap qpel MC, multi-ref DPB (up to 16), ITU-T in-loop deblocking.
+ * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 

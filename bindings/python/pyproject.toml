@@ -24,6 +24,11 @@ classifiers = [
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
 
+[project.urls]
+Homepage = "https://github.com/cabra-lat/cu264"
+Repository = "https://github.com/cabra-lat/cu264"
+License = "https://github.com/cabra-lat/cu264/blob/main/LICENSE"
+
 [project.scripts]
 cu264-py-probe = "cu264.__main__:main"
 
