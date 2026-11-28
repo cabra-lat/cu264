@@ -7,7 +7,7 @@
 
 stdenv.mkDerivation {
   pname = "cu264";
-  version = "0.2.2";
+  version = "0.2.3";
 
   inherit src;
 

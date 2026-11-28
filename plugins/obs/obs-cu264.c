@@ -18,6 +18,13 @@
 
 #include "cu264.h"
 
+/* Core obs_encoder_info / video_output_info ABI is compatible across OBS 30..33+;
+ * report 30.0.0 so binaries compiled on newer libobs headers still load on OBS 30+. */
+#if defined(LIBOBS_API_MAJOR_VER) && LIBOBS_API_MAJOR_VER >= 30
+#  undef LIBOBS_API_VER
+#  define LIBOBS_API_VER MAKE_SEMANTIC_VERSION(30, 0, 0)
+#endif
+
 OBS_DECLARE_MODULE()
 
 MODULE_EXPORT const char *obs_module_name(void) {

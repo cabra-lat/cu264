@@ -549,7 +549,7 @@ GST_PLUGIN_DEFINE(
     cu264,
     "Standalone CUDA Compute H.264 Constrained Baseline plugin",
     plugin_init,
-    "0.2.2",
+    "0.2.3",
     "GPL",
     "cu264",
     "https://github.com/cabra-lat/cu264"

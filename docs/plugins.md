@@ -71,12 +71,12 @@ cmake --build build-obs --config Release
 ### Installing into OBS Studio
 - **Linux:** Copy the single standalone `plugins/obs-cu264.so` (or `lib/obs-plugins/64bit/obs-cu264.so`) from the release `.tar.gz`, or run `make -C plugins/obs install-user`:
   ```bash
-  mkdir -p ~/.config/obs-studio/plugins/cu264/bin/64bit
-  cp plugins/obs-cu264.so ~/.config/obs-studio/plugins/cu264/bin/64bit/
+  mkdir -p ~/.config/obs-studio/plugins/obs-cu264/bin/64bit
+  cp plugins/obs-cu264.so ~/.config/obs-studio/plugins/obs-cu264/bin/64bit/
   ```
-  *(No extra `libcu264.so*` copy or `LD_LIBRARY_PATH` is needed — `libcu264` is statically embedded.)*
+  *(Note: OBS Studio requires the user plugin subfolder name `obs-cu264` to match `obs-cu264.so`. No extra `libcu264.so*` copy or `LD_LIBRARY_PATH` is needed — `libcu264` is statically embedded.)*
 - **Windows:**
-  Copy the standalone `plugins\obs-cu264.dll` from the release ZIP straight into `%APPDATA%\obs-studio\plugins\cu264\bin\64bit\` (or `C:\Program Files\obs-studio\obs-plugins\64bit\`). No extra `cu264.dll` copy is needed alongside it.
+  Copy the standalone `plugins\obs-cu264.dll` from the release ZIP straight into `%APPDATA%\obs-studio\plugins\obs-cu264\bin\64bit\` (or `C:\Program Files\obs-studio\obs-plugins\64bit\`). No extra `cu264.dll` copy is needed alongside it.
 
 Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu264 H.264 (CUDA Compute)`** (supports **NV12** and **I420**, presets `ultrafast..slow`, keyframe interval, GPU selection, and live bitrate updates via `OBS_ENCODER_CAP_DYN_BITRATE`).
 

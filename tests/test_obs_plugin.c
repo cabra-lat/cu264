@@ -211,7 +211,8 @@ int main(int argc, char **argv) {
     uint32_t (*pfn_ver)(void) = (uint32_t (*)(void))dlsym(mod, "obs_module_ver");
     bool (*pfn_load)(void) = (bool (*)(void))dlsym(mod, "obs_module_load");
     assert(pfn_ver && pfn_load);
-    assert(pfn_ver() == LIBOBS_API_VER);
+    uint32_t mod_ver = pfn_ver();
+    assert((mod_ver >> 24) >= 30 && mod_ver <= LIBOBS_API_VER);
     assert(pfn_load() == true && g_enc_registered == 1);
     assert(strcmp(g_registered_enc.id, "cu264_h264") == 0);
     assert(g_registered_enc.type == OBS_ENCODER_VIDEO);

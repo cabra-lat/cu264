@@ -31,7 +31,7 @@ install: $(EXT)
 	install -Dm755 $(EXT) $(DESTDIR)$(PREFIX)/lib/obs-plugins/64bit/$(EXT)
 
 install-user: $(EXT)
-	install -Dm755 $(EXT) "$${HOME}/.config/obs-studio/plugins/cu264/bin/64bit/$(EXT)"
+	install -Dm755 $(EXT) "$${HOME}/.config/obs-studio/plugins/obs-cu264/bin/64bit/$(EXT)"
 
 clean:
 	rm -f obs-cu264.so obs-cu264.dll obsconfig.h
