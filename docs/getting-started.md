@@ -67,11 +67,20 @@ cu264.exe probe
 ```
 
 ### Nix / NixOS (Native & Windows Cross-Compilation)
+[`package.nix`](../package.nix) builds cleanly without `cudaPackages`, and [`flake.nix`](../flake.nix) exposes native (`packages.cu264`), MinGW Windows (`packages.windows`), `overlays.default`, `checks`, and `devShells`:
 ```bash
 nix flake check
 nix build             # -> result/bin/cu264, result/lib/libcu264.so*
 nix build .#windows   # -> result/bin/cu264.exe, result/bin/cu264.dll, result/lib/libcu264.{dll.a,a}
 nix run . -- probe
+nix develop --command make test
+```
+Using `cu264` in a NixOS flake configuration via overlay:
+```nix
+inputs.cu264.url = "github:cabra-lat/cu264";
+# In your NixOS module:
+nixpkgs.overlays = [ cu264.overlays.default ];
+environment.systemPackages = [ pkgs.cu264 ];
 ```
 
 ---
