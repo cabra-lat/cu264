@@ -250,12 +250,12 @@ nix build .#windows   # emits result/bin/cu264.exe, result/bin/cu264.dll, result
 
 Detailed setup guides, release download instructions, and integration examples live in [`docs/`](docs/README.md):
 
-- [**Getting Started, Downloads & CLI**](docs/getting-started.md) — Prebuilt Linux `.tar.gz`, Windows `.zip`, `.whl` wheels (`SHA256SUMS.txt`), source builds, Y4M pipes, and multi-GPU CLI usage.
+- [**Getting Started, Downloads & CLI**](docs/getting-started.md) — Prebuilt Linux `.tar.gz`, Windows `.zip` (including standalone drop-in `obs-cu264` & `gstcu264` plugins), `.whl` wheels (`SHA256SUMS.txt`), source builds, Y4M pipes, and multi-GPU CLI usage.
 - [**Python Bindings & GPU Zero-Copy**](docs/python-bindings.md) — [`bindings/python/`](bindings/python) `cu264` package (`pip install`), NumPy host arrays, PyTorch `__dlpack__`, and CuPy `__cuda_array_interface__`.
-- [**Multimedia Plugins**](docs/plugins.md) — [`plugins/gstreamer/`](plugins/gstreamer) (`cu264enc` / `cu264dec`), [`plugins/obs/`](plugins/obs) (`obs-cu264`), and [`plugins/ffmpeg/`](plugins/ffmpeg) (`cu264_avcodec_bridge` + `libavcodec_libcu264.c`).
+- [**Multimedia Plugins**](docs/plugins.md) — [`plugins/gstreamer/`](plugins/gstreamer) (`cu264enc` / `cu264dec`), [`plugins/obs/`](plugins/obs) (`obs-cu264`), and [`plugins/ffmpeg/`](plugins/ffmpeg) (`cu264_avcodec_bridge` + `libavcodec_libcu264.c`), including one-file user installs on Linux & Windows.
 - [**C API & Zero-Copy Reference**](docs/c-api-and-zero-copy.md) — [`include/cu264.h`](include/cu264.h), `Cu264DevInput`, `Cu264DecDevFrame`, CUDA Primary Context sharing, and MSVC/Linux linking.
 
-Automated CI & Release builds live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (Linux plugins/C11/MinGW cross + Windows MSVC/wheels) and [`.github/workflows/release.yml`](.github/workflows/release.yml) (publishes Linux/Windows archives, wheels, and `SHA256SUMS.txt` on `v*` tags).
+Automated CI & Release builds live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (Linux plugins/C11/MinGW cross + Windows MSVC/wheels/OBS+GStreamer DLLs) and [`.github/workflows/release.yml`](.github/workflows/release.yml) (publishes Linux/Windows archives with standalone plugin binaries, wheels, and `SHA256SUMS.txt` on `v*` tags).
 
 ---
 
@@ -279,7 +279,7 @@ nix develop --command make test
 Using `cu264` in a NixOS flake configuration via overlay:
 ```nix
 {
-  inputs.cu264.url = "github:<owner>/cu264";
+  inputs.cu264.url = "github:cabra-lat/cu264";
   outputs = { nixpkgs, cu264, ... }: {
     nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
       modules = [{

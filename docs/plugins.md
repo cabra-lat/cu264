@@ -9,11 +9,14 @@
 Source: [`plugins/gstreamer/gstcu264.c`](../plugins/gstreamer/gstcu264.c)
 
 ### Installing Prebuilt / Building
-- **Prebuilt Releases:** The Linux release `.tar.gz` bundles `lib/gstreamer-1.0/libgstcu264.so`, and the Windows release `.zip` bundles standalone `plugins\gstcu264.dll` (just copy `gstcu264.dll` into `%GSTREAMER_1_0_ROOT_MSVC_X86_64%\lib\gstreamer-1.0\` or point `GST_PLUGIN_PATH` at `plugins\`).
+- **Prebuilt Releases (Standalone Single-File Drop-In):**
+  - **Linux:** Copy `plugins/libgstcu264.so` (or `lib/gstreamer-1.0/libgstcu264.so`) from the `.tar.gz` directly into `~/.local/share/gstreamer-1.0/plugins/` — `libcu264` is statically embedded, so GStreamer auto-discovers `cu264enc`/`cu264dec` with no extra libraries needed *(on NixOS, where `GST_PLUGIN_SYSTEM_PATH` is preset, use `GST_PLUGIN_PATH=~/.local/share/gstreamer-1.0/plugins`)*.
+  - **Windows:** Copy `plugins\gstcu264.dll` from the `.zip` into `%GSTREAMER_1_0_ROOT_MSVC_X86_64%\lib\gstreamer-1.0\` (or point `GST_PLUGIN_PATH` at `plugins\`).
 - **From Source:** Requires GStreamer 1.0 + `gst-plugins-base` development headers (`libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev` on Debian/Ubuntu, or `nix develop .#plugins`):
 ```bash
 make -j$(nproc)
 make -C plugins/gstreamer
+make -C plugins/gstreamer install-user   # installs standalone ~/.local/share/gstreamer-1.0/plugins/libgstcu264.so
 # Outputs plugins/gstreamer/libgstcu264.so (or gstcu264.dll on Windows)
 ```
 
@@ -66,12 +69,12 @@ cmake --build build-obs --config Release
 ```
 
 ### Installing into OBS Studio
-- **Linux:**
+- **Linux:** Copy the single standalone `plugins/obs-cu264.so` (or `lib/obs-plugins/64bit/obs-cu264.so`) from the release `.tar.gz`, or run `make -C plugins/obs install-user`:
   ```bash
   mkdir -p ~/.config/obs-studio/plugins/cu264/bin/64bit
-  cp plugins/obs/obs-cu264.so ~/.config/obs-studio/plugins/cu264/bin/64bit/
-  cp libcu264.so* ~/.config/obs-studio/plugins/cu264/bin/64bit/
+  cp plugins/obs-cu264.so ~/.config/obs-studio/plugins/cu264/bin/64bit/
   ```
+  *(No extra `libcu264.so*` copy or `LD_LIBRARY_PATH` is needed — `libcu264` is statically embedded.)*
 - **Windows:**
   Copy the standalone `plugins\obs-cu264.dll` from the release ZIP straight into `%APPDATA%\obs-studio\plugins\cu264\bin\64bit\` (or `C:\Program Files\obs-studio\obs-plugins\64bit\`). No extra `cu264.dll` copy is needed alongside it.
 
