@@ -81,15 +81,20 @@ cmake --build build-obs --config Release
 Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu264 H.264 (CUDA Compute)`** (supports **NV12** and **I420**, presets `ultrafast..slow`, keyframe interval, GPU selection, and live bitrate updates via `OBS_ENCODER_CAP_DYN_BITRATE`).
 
 ### Testing the OBS Plugin
-Compiles against real `<obs-module.h>` / `<obs-encoder.h>` ABI headers, loads `obs-cu264.so` via `dlopen`, and runs encode/update/extradata/decode verification:
-```bash
-nix develop .#plugins --command bash -c '
-  make -C plugins/obs OBS_INC="$OBS_INC"
-  gcc -O2 -Wall -Wextra -Werror -rdynamic -Iplugins/obs -Iinclude -I"$OBS_INC" \
-    tests/test_obs_plugin.c -L. -lcu264 -Wl,-rpath,. -ldl -o /tmp/test_obs_plugin
-  /tmp/test_obs_plugin ./plugins/obs/obs-cu264.so
-'
-```
+- **Real `libobs` registration/properties/defaults (non-mocked, used in CI on Linux & Windows):**
+  ```bash
+  gcc -O2 -Wall -Wextra -Werror -I/usr/include/obs tests/test_obs_real.c -lobs -o /tmp/test_obs_real
+  /tmp/test_obs_real ./plugins/obs/obs-cu264.so
+  ```
+- **Standalone GPU encode/update/extradata/decode roundtrip harness:**
+  ```bash
+  nix develop .#plugins --command bash -c '
+    make -C plugins/obs OBS_INC="$OBS_INC"
+    gcc -O2 -Wall -Wextra -Werror -rdynamic -Iplugins/obs -Iinclude -I"$OBS_INC" \
+      tests/test_obs_plugin.c -L. -lcu264 -Wl,-rpath,. -ldl -o /tmp/test_obs_plugin
+    /tmp/test_obs_plugin ./plugins/obs/obs-cu264.so
+  '
+  ```
 
 ---
 

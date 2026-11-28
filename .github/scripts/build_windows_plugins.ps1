@@ -35,7 +35,7 @@ if (-not (Test-Path $ObsZip)) {
 if (-not (Test-Path "$ObsBinRoot\bin\64bit\obs.dll")) {
     New-Item -ItemType Directory -Force -Path $ObsBinRoot | Out-Null
     Invoke-Checked {
-        python -c "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); [z.extract(n, sys.argv[2]) for n in z.namelist() if n.startswith('bin/64bit/')]" $ObsZip $ObsBinRoot
+        python -c "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); [z.extract(n, sys.argv[2]) for n in z.namelist() if n.startswith('bin/64bit/') or n.startswith('data/libobs/')]" $ObsZip $ObsBinRoot
     }
 }
 if (-not (Test-Path "$ObsSrcRoot\libobs\obs.h")) {
@@ -53,6 +53,19 @@ Invoke-Checked {
 Invoke-Checked { cmake --build $BuildObs --config Release --parallel }
 $ObsPluginDll = Join-Path $BuildObs "Release\obs-cu264.dll"
 Invoke-Checked { python "$RepoRoot\.github\scripts\verify_win_obs_dll.py" $ObsPluginDll "$ObsBinRoot\bin\64bit" }
+
+$ObsTestExe = Join-Path $ObsBinRoot "bin\64bit\test_obs_real.exe"
+Invoke-Checked { cl /nologo /std:c11 /W4 /O2 /MD "$RepoRoot\tests\test_obs_real.c" "/I$ObsSrcRoot\libobs" $ObsLib /link "/OUT:$ObsTestExe" }
+$ObsPluginFwd = $ObsPluginDll -replace '\\', '/'
+$PrevObsPath = $env:PATH
+try {
+    $env:PATH = "$ObsBinRoot\bin\64bit;$PrevObsPath"
+    Push-Location "$ObsBinRoot\bin\64bit"
+    Invoke-Checked { & $ObsTestExe $ObsPluginFwd }
+} finally {
+    Pop-Location -ErrorAction SilentlyContinue
+    $env:PATH = $PrevObsPath
+}
 
 Write-Host "=== [2/2] Building standalone gstcu264.dll against GStreamer $GstVersion MSVC ==="
 $GstStage = "C:\gst-sdk"

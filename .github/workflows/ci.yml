@@ -93,9 +93,9 @@ jobs:
 
           make -C plugins/obs OBS_INC=/usr/include/obs
           ! ldd plugins/obs/obs-cu264.so | grep -q "libcu264\.so"
-          gcc -O2 -Wall -Wextra -Werror -rdynamic -Iplugins/obs -Iinclude -I/usr/include/obs \
-            tests/test_obs_plugin.c -L. -lcu264 -Wl,-rpath,. -ldl -o /tmp/test_obs_plugin
-          /tmp/test_obs_plugin ./plugins/obs/obs-cu264.so --cpu-only
+          gcc -O2 -Wall -Wextra -Werror -I/usr/include/obs \
+            tests/test_obs_real.c -lobs -o /tmp/test_obs_real
+          /tmp/test_obs_real ./plugins/obs/obs-cu264.so
 
           make -C plugins/ffmpeg
           gcc -O2 -Wall -Wextra -Werror -Iplugins/ffmpeg -Iinclude $(pkg-config --cflags libavcodec libavutil) \
