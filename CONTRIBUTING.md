@@ -36,7 +36,9 @@ make test
 
 ## High-Impact Areas
 
+See [`ROADMAP.md`](ROADMAP.md) for the full H.264 profile and runtime plan. Immediate high-ROI areas:
+
+- **Decoder Main & High Profile support:** Extending [`src/cu264_dec.c`](src/cu264_dec.c) and decoder kernels for CABAC, `8×8` transforms, and `B`-slices so NVDEC-less GPUs can decode standard `.mp4`/`.mkv` streams.
+- **Encoder CABAC (Main Profile) & `8×8` Transforms (Constrained High):** Adding host-side CABAC overlapped via `d2h_stream` and `8×8` transforms without introducing B-frame reordering latency.
 - **Persistent decoder wavefront kernels:** Replacing host/graph step iteration in `k_dec_intra_diag` / `k_deblock_dec_diag` with an in-kernel persistent tile scheduler (`sm_50`).
-- **Zero-copy device-pointer API:** Accepting/returning `CUdeviceptr` / OpenGL PBO textures for compositors and GStreamer/OBS pipelines.
-- **Framework plugins:** Native `GstVideoEncoder` / `GstVideoDecoder`, OBS Studio `obs_encoder_info`, and FFmpeg `libavcodec` (`h264_cuda`) wrappers.
-- **CABAC / Main Profile exploration:** Parallelized syntax element offload or GPU-assisted RDO.
+- **Zero-copy plugin texture ingest:** OpenGL PBO / Vulkan / DMA-BUF / D3D11 interop for OBS Studio and GStreamer pipelines.
