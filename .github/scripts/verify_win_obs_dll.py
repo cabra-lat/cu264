@@ -23,10 +23,10 @@ def main() -> None:
         errors="replace",
     )
     print(deps)
-    deps_lower = deps.lower()
-    if "cu264.dll" in deps_lower:
+    dep_dlls = {line.strip().lower() for line in deps.splitlines() if line.strip().lower().endswith(".dll") and "dump of file" not in line.lower()}
+    if "cu264.dll" in dep_dlls:
         raise AssertionError(f"{plugin_dll.name} must be standalone (unexpected import cu264.dll)")
-    if "obs.dll" not in deps_lower:
+    if "obs.dll" not in dep_dlls:
         raise AssertionError(f"{plugin_dll.name} must import obs.dll")
 
     os.add_dll_directory(str(obs_bin))

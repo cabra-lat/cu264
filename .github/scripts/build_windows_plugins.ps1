@@ -93,7 +93,7 @@ $GstPluginDll = Join-Path $BuildGst "Release\gstcu264.dll"
 
 $GstDeps = (dumpbin /nologo /dependents $GstPluginDll) | Out-String
 Write-Host $GstDeps
-if ($GstDeps.ToLower().Contains("cu264.dll")) {
+if ($GstDeps -split "\r?\n" | Where-Object { $_.Trim().ToLower() -eq "cu264.dll" }) {
     throw "gstcu264.dll must be standalone (unexpected dependency on cu264.dll)"
 }
 
