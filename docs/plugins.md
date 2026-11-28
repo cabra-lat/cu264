@@ -8,8 +8,9 @@
 
 Source: [`plugins/gstreamer/gstcu264.c`](../plugins/gstreamer/gstcu264.c)
 
-### Building
-Requires GStreamer 1.0 + `gst-plugins-base` development headers (`libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev` on Debian/Ubuntu, or `nix develop .#plugins`):
+### Installing Prebuilt / Building
+- **Prebuilt Releases:** The Linux release `.tar.gz` bundles `lib/gstreamer-1.0/libgstcu264.so`, and the Windows release `.zip` bundles standalone `plugins\gstcu264.dll` (just copy `gstcu264.dll` into `%GSTREAMER_1_0_ROOT_MSVC_X86_64%\lib\gstreamer-1.0\` or point `GST_PLUGIN_PATH` at `plugins\`).
+- **From Source:** Requires GStreamer 1.0 + `gst-plugins-base` development headers (`libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev` on Debian/Ubuntu, or `nix develop .#plugins`):
 ```bash
 make -j$(nproc)
 make -C plugins/gstreamer
@@ -72,7 +73,7 @@ cmake --build build-obs --config Release
   cp libcu264.so* ~/.config/obs-studio/plugins/cu264/bin/64bit/
   ```
 - **Windows:**
-  Copy `obs-cu264.dll` and `cu264.dll` into `%APPDATA%\obs-studio\plugins\cu264\bin\64bit\`.
+  Copy the standalone `plugins\obs-cu264.dll` from the release ZIP straight into `%APPDATA%\obs-studio\plugins\cu264\bin\64bit\` (or `C:\Program Files\obs-studio\obs-plugins\64bit\`). No extra `cu264.dll` copy is needed alongside it.
 
 Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu264 H.264 (CUDA Compute)`** (supports **NV12** and **I420**, presets `ultrafast..slow`, keyframe interval, GPU selection, and live bitrate updates via `OBS_ENCODER_CAP_DYN_BITRATE`).
 

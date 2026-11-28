@@ -11,6 +11,9 @@
 *.whl
 build/
 build-cmake/
+build-obs/
+build-gst/
+deps/
 dist/
 dist_wheels/
 dist-wheels/

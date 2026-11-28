@@ -152,3 +152,8 @@ jobs:
           python -c "import glob, subprocess, sys; whls = sorted(glob.glob('dist_wheels/*.whl')); assert whls; subprocess.check_call([sys.executable, '-m', 'wheel', 'tags', '--platform-tag', 'win_amd64', '--remove'] + whls); tagged = sorted(glob.glob('dist_wheels/*-win_amd64.whl')); assert tagged; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', '--force-reinstall'] + tagged)" || exit /b 1
           pushd stage && python -c "import cu264; cu264._core.get_lib(); assert cu264.device_count() >= 0; print('Windows wheel loaded OK:', cu264.__file__)" && popd || exit /b 1
           python tests\test_python_bindings.py --cpu-only || exit /b 1
+
+      - name: Build & verify standalone Windows plugins (obs-cu264.dll & gstcu264.dll)
+        shell: pwsh
+        run: |
+          .\.github\scripts\build_windows_plugins.ps1 -StaticLib stage\lib\cu264_static.lib

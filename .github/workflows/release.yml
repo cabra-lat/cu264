@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.2.1)"
         required: true
-        default: "v0.2.0"
+        default: "v0.2.1"
 
 permissions:
   contents: write
@@ -102,10 +102,12 @@ jobs:
           cmake --install build --config Release --prefix stage
 
           $outDir = "cu264-$tag-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path "$outDir\bin", "$outDir\lib", "$outDir\include", "$outDir\docs", "dist-release" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$outDir\bin", "$outDir\lib", "$outDir\include", "$outDir\plugins", "$outDir\docs", "dist-release" | Out-Null
           Copy-Item stage\bin\* "$outDir\bin\"
           Copy-Item stage\lib\* "$outDir\lib\"
           Copy-Item stage\include\cu264.h "$outDir\include\"
+          Copy-Item plugins\ffmpeg\cu264_avcodec_bridge.h, plugins\ffmpeg\cu264_avcodec_bridge.c "$outDir\include\"
+          .\.github\scripts\build_windows_plugins.ps1 -StaticLib stage\lib\cu264_static.lib -OutPluginsDir "$outDir\plugins"
           Copy-Item LICENSE, README.md "$outDir\"
           Copy-Item docs\*.md "$outDir\docs\"
           Compress-Archive -Path $outDir -DestinationPath "dist-release\$outDir.zip" -Force

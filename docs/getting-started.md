@@ -12,15 +12,17 @@ Download archives from the **GitHub Releases** page (verified with `SHA256SUMS.t
 - Archive: `cu264-<tag>-linux-x86_64.tar.gz`
   - Contains `bin/cu264`, `lib/libcu264.so*`, `lib/libcu264.a`, `lib/gstreamer-1.0/libgstcu264.so`, `lib/obs-plugins/64bit/obs-cu264.so`, `include/cu264.h`, and `lib/pkgconfig/cu264.pc`.
 ```bash
-tar -xzf cu264-v0.2.0-linux-x86_64.tar.gz
-cd cu264-v0.2.0-linux-x86_64
+tar -xzf cu264-v0.2.1-linux-x86_64.tar.gz
+cd cu264-v0.2.1-linux-x86_64
 ./bin/cu264 probe
 ```
 
 ### Windows (`x86_64`)
 - Archive: `cu264-<tag>-windows-x86_64.zip`
-  - Contains `bin\cu264.exe`, `bin\cu264.dll`, `lib\cu264.lib`, `lib\cu264_static.lib`, and `include\cu264.h`.
-  - No CUDA Toolkit DLLs or extra MinGW runtime DLLs required (`cu264.exe` imports only `KERNEL32.dll` and the OS C runtime, loading `System32\nvcuda.dll` dynamically).
+  - Contains `bin\cu264.exe`, `bin\cu264.dll`, `lib\cu264.lib`, `lib\cu264_static.lib`, `include\cu264.h`, `include\cu264_avcodec_bridge.{h,c}`, plus **standalone single-file plugins** in `plugins\`:
+    - `plugins\obs-cu264.dll` — just copy this single DLL into `%APPDATA%\obs-studio\plugins\cu264\bin\64bit\` (or `obs-plugins\64bit\`).
+    - `plugins\gstcu264.dll` — just copy into GStreamer's `lib\gstreamer-1.0\` (or add `plugins\` to `GST_PLUGIN_PATH`).
+  - No CUDA Toolkit DLLs or extra MinGW runtime DLLs required (`cu264.exe` and the standalone plugins load `System32\nvcuda.dll` dynamically).
 ```cmd
 cu264.exe probe
 ```
