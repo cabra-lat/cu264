@@ -222,14 +222,23 @@ typedef struct {
     int16_t  mvx[16];           /* H.264 Z-order 0..15 quarter-pel MVs */
     int16_t  mvy[16];
     int8_t   ref_idx[16];       /* H.264 Z-order 0..15 ref_list_l0 idx (-1 if unavailable/intra) */
+    uint8_t  ref_dpb[16];       /* H.264 Z-order 0..15 resolved DPB slot (0xFF if intra) for deblock */
     uint32_t block_mask;        /* bits 0..26 coded blocks stored in nz_blocks[] (order: 24, 0..15, 25, 26, 16..23) */
     uint32_t coeff_offset;      /* slot index in nz_blocks[], OR pcm_idx in pcm_buf[] for I_PCM */
-} Cu264DecMbMeta;               /* sizeof == 112 */
+} Cu264DecMbMeta;               /* sizeof == 128 */
 
 typedef struct {
     uint64_t y[16];
     uint64_t u[16];
     uint64_t v[16];
+    int16_t  luma_w[16];
+    int16_t  luma_o[16];
+    int16_t  chroma_w[16][2];
+    int16_t  chroma_o[16][2];
+    int32_t  weighted_flag;
+    int32_t  luma_denom;
+    int32_t  chroma_denom;
+    int32_t  pad;
 } Cu264DecDpbPtrs;
 
 #endif /* CU264_CUDA_H */

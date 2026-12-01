@@ -1649,28 +1649,43 @@ static int parse_slice_mbs_cabac(
     return 0;
 }
 
-static int parse_pred_weight_table_p(Cu264BitReader *br, int num_ref_l0_active) {
+static int parse_pred_weight_table_p(
+    Cu264BitReader *br, int num_ref_l0_active, Cu264DecDpbPtrs *ptrs
+) {
     uint32_t luma_denom = br_get_ue(br);
     uint32_t chroma_denom = br_get_ue(br);
     if (luma_denom > 7u || chroma_denom > 7u) return -1;
     int luma_ident = 1 << luma_denom;
     int chroma_ident = 1 << chroma_denom;
+    for (int i = 0; i < 16; i++) {
+        ptrs->luma_w[i] = (int16_t)luma_ident;
+        ptrs->luma_o[i] = 0;
+        ptrs->chroma_w[i][0] = ptrs->chroma_w[i][1] = (int16_t)chroma_ident;
+        ptrs->chroma_o[i][0] = ptrs->chroma_o[i][1] = 0;
+    }
     int non_identity = 0;
-    for (int i = 0; i < num_ref_l0_active; i++) {
+    for (int i = 0; i < num_ref_l0_active && i < 16; i++) {
         if (br_get_bits(br, 1)) {
             int w = br_get_se(br);
             int o = br_get_se(br);
+            ptrs->luma_w[i] = (int16_t)w;
+            ptrs->luma_o[i] = (int16_t)o;
             if (w != luma_ident || o != 0) non_identity = 1;
         }
         if (br_get_bits(br, 1)) {
             for (int c = 0; c < 2; c++) {
                 int w = br_get_se(br);
                 int o = br_get_se(br);
+                ptrs->chroma_w[i][c] = (int16_t)w;
+                ptrs->chroma_o[i][c] = (int16_t)o;
                 if (w != chroma_ident || o != 0) non_identity = 1;
             }
         }
     }
-    return non_identity ? -1 : 0;
+    ptrs->luma_denom = (int32_t)luma_denom;
+    ptrs->chroma_denom = (int32_t)chroma_denom;
+    ptrs->weighted_flag = non_identity;
+    return 0;
 }
 
 static int parse_and_launch_slice(
@@ -1788,8 +1803,10 @@ static int parse_and_launch_slice(
         }
     }
 
+    Cu264DecDpbPtrs host_ptrs;
+    memset(&host_ptrs, 0, sizeof(host_ptrs));
     if (slice_type == 0 && pps->weighted_pred_flag) {
-        if (parse_pred_weight_table_p(br, num_ref_l0_active) < 0) return -1;
+        if (parse_pred_weight_table_p(br, num_ref_l0_active, &host_ptrs) < 0) return -1;
     }
 
     // Decoded reference picture marking (parse before slice_qp_delta!)
@@ -2067,11 +2084,22 @@ static int parse_and_launch_slice(
 
     double t_parse_end = cu264_mono_ms();
 
+    for (int i = first_mb; i < d->num_mbs; i++) {
+        if (d->mb_slice_id[i] != d->cur_slice_id) continue;
+        Cu264DecMbMeta *m = &d->h_meta[i];
+        if (m->mb_kind == 0) {
+            for (int b = 0; b < 16; b++) {
+                int ri = m->ref_idx[b];
+                m->ref_dpb[b] = (ri >= 0 && ri < 16) ? (uint8_t)ref_list_l0[ri] : 0xFFu;
+            }
+        } else {
+            memset(m->ref_dpb, 0xFF, 16);
+        }
+    }
+
     // Wait until full picture is parsed (supports multi-slice or single-slice full picture)
     g_cu264_cu.cuCtxSetCurrent(d->cu_ctx);
 
-    Cu264DecDpbPtrs host_ptrs;
-    memset(&host_ptrs, 0, sizeof(host_ptrs));
     for (int i = 0; i < 16; i++) {
         int s = ref_list_l0[i];
         host_ptrs.y[i] = (uint64_t)d->dpb[s].d_y;

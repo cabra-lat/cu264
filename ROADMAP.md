@@ -5,7 +5,7 @@
 `cu264` currently encodes and decodes both **H.264 Constrained Baseline Profile** and **Main Profile (I/P + CABAC)**:
 
 - **Constrained Baseline Profile (`profile_idc = 66`):** `constraint_set0_flag = 1`, `constraint_set1_flag = 1`, [`CU264_PROFILE_BASELINE`](include/cu264.h#L69) (`--profile baseline`, default). Removes obsolete error-resilience tools (FMO, ASO, RS) and uses universal `I`/`P` + `CAVLC` syntax compatible across WebRTC, browsers, mobile devices, and desktop players.
-- **Main Profile (`profile_idc = 77`):** `constraint_set1_flag = 1`, `entropy_coding_mode_flag = 1`, [`CU264_PROFILE_MAIN`](include/cu264.h#L70) (`--profile main` / OBS `profile` / GStreamer `profile=main` / Python `profile="main"`). Host-side ITU-T Clause 9.3 CABAC encoder + I/P-slice CABAC decoder (including multi-ref DPB, `P_8x8` sub-MBs, `I_PCM`, and identity-weight `pred_weight_table`), keeping zero frame-reordering latency (`B`-frames = 0).
+- **Main Profile (`profile_idc = 77`):** `constraint_set1_flag = 1`, `entropy_coding_mode_flag = 1`, [`CU264_PROFILE_MAIN`](include/cu264.h#L70) (`--profile main` / OBS `profile` / GStreamer `profile=main` / Python `profile="main"`). Host-side ITU-T Clause 9.3 CABAC encoder + I/P-slice CABAC decoder (including multi-ref DPB, `P_8x8` sub-MBs, `I_PCM`, and explicit weighted P prediction `weightp=1/2`), keeping zero frame-reordering latency (`B`-frames = 0).
 
 ---
 
@@ -13,7 +13,7 @@
 
 | Priority | Target | Key Capabilities | Why It Fits `cu264` |
 | :--- | :--- | :--- | :--- |
-| **1. Decoder: High Profile & `B`-Slices** | `cu264_dec` (`profile_idc = 100`) | `8×8` integer IDCT & `8×8` intra prediction, custom scaling lists, explicit weighted P prediction, and `B`-slice decoding (`B_Direct` / bi-predictive MC) | Builds on Main Profile CABAC to unlock hardware-free CUDA compute decode for virtually all real-world `.mp4`/`.mkv`, YouTube, and Twitch streams on NVDEC-less GPUs (`940MX`, `GT 1030`, MX series). |
+| **1. Decoder: High Profile & `B`-Slices** | `cu264_dec` (`profile_idc = 100`) | `8×8` integer IDCT & `8×8` intra prediction, custom scaling lists, and `B`-slice decoding (`B_Direct` / bi-predictive MC) | Builds on Main Profile CABAC + `weightp` to unlock hardware-free CUDA compute decode for virtually all real-world `.mp4`/`.mkv`, YouTube, and Twitch streams on NVDEC-less GPUs (`940MX`, `GT 1030`, MX series). |
 | **2. Encoder: Constrained High Profile** | `profile_idc = 100` (`constraint_set4_flag = 1`, `constraint_set5_flag = 1`) | `8×8` integer transform (`transform_8x8_mode_flag`), custom quantization matrices, and `8×8` intra prediction (with CABAC, still **zero B-frames**) | Best visual quality upgrade for OBS Studio, GStreamer, and WebRTC: `8×8` transforms parallelize cleanly inside 32/64-thread macroblock kernels while keeping zero-latency frame ordering. |
 | **3. Runtime & Zero-Copy Plugins** | Decoder & Plugin I/O | Persistent row-stealing decoder wavefront kernels (`k_dec_intra_persistent` / `k_deblock_dec_persistent`); GPU texture / DMA-BUF / GL PBO zero-copy ingest in OBS & GStreamer plugins | Replaces per-DPB diagonal CUDA Graph iterations with a single persistent launch (matching the encoder) and eliminates CPU frame uploads from compositors. |
 

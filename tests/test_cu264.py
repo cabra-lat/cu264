@@ -362,23 +362,32 @@ def run_cu264_encoder_test(enable_deblock: int, preset: str = "medium", profile:
     return h264_path, dec_ff
 
 
-def make_x264_stream(out_path: Path, w: int, h: int, refs: int, deblock: bool, profile: str = "baseline"):
-    # Generate 24 complex test frames (textured noise + moving boxes + flash) encoded by libx264!
+def make_x264_stream(out_path: Path, w: int, h: int, refs: int, deblock: bool, profile: str = "baseline", weightp: int = 0, fade: bool = False):
+    # Generate 24 complex test frames (textured noise + moving boxes + flash or fade) encoded by libx264!
     raw_path = out_path.with_suffix(".yuv")
     yy, xx = np.mgrid[0:h, 0:w]
     rng = np.random.default_rng(42)
     tex = rng.integers(20, 220, size=(h, w), dtype=np.uint8)
+    base_y = (60 + 80 * np.sin(xx * 0.05) * np.cos(yy * 0.05) + (xx % 32)).astype(np.float32)
+    base_u = (100 + 30 * np.sin(xx[::2, ::2] * 0.04)).astype(np.float32)
+    base_v = (150 + 30 * np.cos(yy[::2, ::2] * 0.04)).astype(np.float32)
     with open(raw_path, "wb") as f:
         for i in range(24):
-            frame_y = np.roll(tex, shift=(i * 3, i * 2), axis=(0, 1)).copy()
-            if i % 7 == 3:
-                frame_y[h // 4:3 * h // 4, w // 4:3 * w // 4] = (40 + i * 7) % 240
-            frame_u = ((xx[::2, ::2] + i * 5) & 0xFF).astype(np.uint8)
-            frame_v = ((yy[::2, ::2] * 2 + i * 3) & 0xFF).astype(np.uint8)
+            if fade:
+                gain = 0.4 + 0.05 * i
+                frame_y = np.clip(base_y * gain + i * 3, 16, 235).astype(np.uint8)
+                frame_u = np.clip((base_u - 128) * gain + 128 + i * 2, 16, 240).astype(np.uint8)
+                frame_v = np.clip((base_v - 128) * gain + 128 - i * 2, 16, 240).astype(np.uint8)
+            else:
+                frame_y = np.roll(tex, shift=(i * 3, i * 2), axis=(0, 1)).copy()
+                if i % 7 == 3:
+                    frame_y[h // 4:3 * h // 4, w // 4:3 * w // 4] = (40 + i * 7) % 240
+                frame_u = ((xx[::2, ::2] + i * 5) & 0xFF).astype(np.uint8)
+                frame_v = ((yy[::2, ::2] * 2 + i * 3) & 0xFF).astype(np.uint8)
             f.write(frame_y.tobytes() + frame_u.tobytes() + frame_v.tobytes())
 
     cabac = 1 if profile == "main" else 0
-    x264_params = f"bframes=0:cabac={cabac}:ref={refs}:deblock={1 if deblock else 0}:weightp=0"
+    x264_params = f"bframes=0:cabac={cabac}:ref={refs}:deblock={1 if deblock else 0}:weightp={weightp}"
     subprocess.run([
         "ffmpeg", "-hide_banner", "-v", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-r", "30", "-i", str(raw_path),
@@ -436,6 +445,10 @@ def main():
     x264_m2 = TMPD / ("test_x264_main_360_nodeb_ref1.h264")
     make_x264_stream(x264_m2, 640, 360, refs=1, deblock=False, profile="main")
     verify_bitexact("libx264_main_640x360_crop_nodeblock", x264_m2, 640, 360)
+
+    x264_m3 = TMPD / ("test_x264_main_360_weightp2.h264")
+    make_x264_stream(x264_m3, 640, 360, refs=3, deblock=True, profile="main", weightp=2, fade=True)
+    verify_bitexact("libx264_main_640x360_weightp2_fade", x264_m3, 640, 360)
 
     # Tier 1 API & Pipe Tests: YUV420p byte-identical vs NV12 + Y4M/stdin/stdout streaming roundtrip
     assert LIB.cu264_device_count() >= 1
