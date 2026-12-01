@@ -39,7 +39,7 @@ make test
 
 See [`ROADMAP.md`](ROADMAP.md) for the full H.264 profile and runtime plan. Immediate high-ROI areas:
 
-- **Decoder High Profile & `B`-Slice support:** Extending [`src/cu264_dec.c`](src/cu264_dec.c) and decoder kernels for `8×8` transforms and `B`-slices so NVDEC-less GPUs can decode virtually all standard `.mp4`/`.mkv` streams.
+- **Decoder `B`-Slice support:** Extending [`src/cu264_dec.c`](src/cu264_dec.c) and decoder kernels for `B`-slices (`B_Direct` and bi-predictive MC) alongside existing High Profile `8×8` IDCT/Intra/scaling-list decoding.
 - **Encoder `8×8` Transforms (Constrained High Profile):** Adding `8×8` integer transforms and `8×8` intra prediction alongside Main Profile CABAC without introducing B-frame reordering latency.
 - **Persistent decoder wavefront kernels:** Replacing host/graph step iteration in `k_dec_intra_diag` / `k_deblock_dec_diag` with an in-kernel persistent tile scheduler (`sm_50`).
 - **Zero-copy plugin texture ingest:** OpenGL PBO / Vulkan / DMA-BUF / D3D11 interop for OBS Studio and GStreamer pipelines.

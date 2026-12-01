@@ -38,7 +38,7 @@ typedef struct {
     uint8_t  chroma_mode;       // 0=DC, 1=H, 2=V, 3=Plane
     uint8_t  qp;                // Luma QP 0..51 (0 for I_PCM)
     uint8_t  constrained_intra;
-    uint8_t  pad;
+    uint8_t  transform_8x8;
     uint16_t luma_nz_mask;
     uint8_t  intra4x4_modes[16];
     int16_t  mvx[16];
@@ -60,11 +60,24 @@ typedef struct {
     int32_t  weighted_flag;
     int32_t  luma_denom;
     int32_t  chroma_denom;
-    int32_t  pad;
+    int32_t  second_chroma_qp_off;
+    uint8_t  s4[6][16];
+    uint8_t  s8[2][64];
 } Cu264DecDpbPtrs;
 
 __constant__ int c_zig[16] = {
     0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15
+};
+
+__constant__ int c_zig8[64] = {
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
 };
 
 __constant__ uint8_t c_inv_zig[16] = {
@@ -99,6 +112,15 @@ __constant__ int c_V[6][3] = {
     {14, 23, 18},
     {16, 25, 20},
     {18, 29, 23}
+};
+
+__constant__ int c_V8[6][6] = {
+    {20, 18, 32, 19, 25, 24},
+    {22, 19, 35, 21, 28, 26},
+    {26, 23, 42, 24, 33, 31},
+    {28, 25, 45, 26, 35, 33},
+    {32, 28, 51, 30, 40, 38},
+    {36, 32, 58, 34, 46, 43}
 };
 
 __constant__ int c_chroma_qp[52] = {
@@ -156,6 +178,82 @@ __device__ __forceinline__ int pos_class(int rc) {
     if ((r & 1) == 0 && (c & 1) == 0) return 0;
     if ((r & 1) == 1 && (c & 1) == 1) return 1;
     return 2;
+}
+
+__device__ __forceinline__ int pos_class8(int rc) {
+    int r = (rc >> 3) & 3;
+    int c = rc & 3;
+    if ((r & 1) == 0 && (c & 1) == 0) {
+        if (r == 0 && c == 0) return 0;
+        if (r == 2 && c == 2) return 2;
+        return 4;
+    }
+    if ((r & 1) == 1 && (c & 1) == 1) return 1;
+    if (r == 0 || c == 0) return 3;
+    return 5;
+}
+
+__device__ __forceinline__ int dequant4x4_coeff(int zval, int qp_mod, int qp_div, int rc, int weight) {
+    int ls = c_V[qp_mod][pos_class(rc)] * weight;
+    if (qp_div >= 4) return (zval * ls) << (qp_div - 4);
+    return (zval * ls + (1 << (3 - qp_div))) >> (4 - qp_div);
+}
+
+__device__ __forceinline__ int dequant8x8_coeff(int zval, int qp_mod, int qp_div, int rc, int weight) {
+    int ls = c_V8[qp_mod][pos_class8(rc)] * weight;
+    if (qp_div >= 6) return (zval * ls) << (qp_div - 6);
+    return (zval * ls + (1 << (5 - qp_div))) >> (6 - qp_div);
+}
+
+__device__ void idct8x8_add_clip(const int16_t *z, int qp_mod, int qp_div, const uint8_t *s8, const int pred[64], uint8_t *dst, int stride) {
+    int d[64];
+    #pragma unroll
+    for (int k = 0; k < 64; k++) d[k] = 0;
+    for (int k = 0; k < 64; k++) {
+        int rc = c_zig8[k];
+        if (z[k] != 0) d[rc] = dequant8x8_coeff((int)z[k], qp_mod, qp_div, rc, (int)s8[rc]);
+    }
+    int m[64];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) {
+        const int *in = &d[r * 8];
+        int e0 = in[0] + in[4];
+        int e2 = in[0] - in[4];
+        int e4 = (in[2] >> 1) - in[6];
+        int e6 = in[2] + (in[6] >> 1);
+        int b0 = e0 + e6, b2 = e2 + e4, b4 = e2 - e4, b6 = e0 - e6;
+        int a1 = -in[3] + in[5] - in[7] - (in[7] >> 1);
+        int a3 =  in[1] + in[7] - in[3] - (in[3] >> 1);
+        int a5 = -in[1] + in[7] + in[5] + (in[5] >> 1);
+        int a7 =  in[3] + in[5] + in[1] + (in[1] >> 1);
+        int b1 = a1 + (a7 >> 2);
+        int b3 = a3 + (a5 >> 2);
+        int b5 = (a3 >> 2) - a5;
+        int b7 = a7 - (a1 >> 2);
+        int *row = &m[r * 8];
+        row[0] = b0 + b7; row[1] = b2 + b5; row[2] = b4 + b3; row[3] = b6 + b1;
+        row[4] = b6 - b1; row[5] = b4 - b3; row[6] = b2 - b5; row[7] = b0 - b7;
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {
+        int c0 = m[0 * 8 + c], c1 = m[1 * 8 + c], c2 = m[2 * 8 + c], c3 = m[3 * 8 + c];
+        int c4 = m[4 * 8 + c], c5 = m[5 * 8 + c], c6 = m[6 * 8 + c], c7 = m[7 * 8 + c];
+        int e0 = c0 + c4, e2 = c0 - c4;
+        int e4 = (c2 >> 1) - c6, e6 = c2 + (c6 >> 1);
+        int b0 = e0 + e6, b2 = e2 + e4, b4 = e2 - e4, b6 = e0 - e6;
+        int a1 = -c3 + c5 - c7 - (c7 >> 1);
+        int a3 =  c1 + c7 - c3 - (c3 >> 1);
+        int a5 = -c1 + c7 + c5 + (c5 >> 1);
+        int a7 =  c3 + c5 + c1 + (c1 >> 1);
+        int b1 = a1 + (a7 >> 2);
+        int b3 = a3 + (a5 >> 2);
+        int b5 = (a3 >> 2) - a5;
+        int b7 = a7 - (a1 >> 2);
+        int o[8] = { b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7 };
+        for (int r = 0; r < 8; r++) {
+            dst[r * stride + c] = (uint8_t)clampi(pred[r * 8 + c] + ((o[r] + 32) >> 6), 0, 255);
+        }
+    }
 }
 
 /* ── Exact ITU-T H.264 6-Tap Luma Quarter-Pel Interpolation ── */
@@ -3261,7 +3359,8 @@ extern "C" __global__ void k_deblock_dec_diag(
     uint8_t * __restrict__ rec_v,
     const Cu264DecMbMeta * __restrict__ meta,
     int w, int mb_w, int mb_h, int step,
-    int alpha_off, int beta_off, int chroma_qp_off
+    int alpha_off, int beta_off, int chroma_qp_off,
+    const Cu264DecDpbPtrs * __restrict__ dpb
 ) {
     int idx = (int)blockIdx.x;
     int y_min = step - (mb_w - 1);
@@ -3276,14 +3375,16 @@ extern "C" __global__ void k_deblock_dec_diag(
     const Cu264DecMbMeta *mq = &meta[mb_q];
     int q_intra = (mq->mb_kind != 0);
     int qp_q = (int)mq->qp;
-    int qpc_q = c_chroma_qp[clampi(qp_q + chroma_qp_off, 0, 51)];
     int blk = (tid < 16) ? (tid >> 2) : ((tid & 7) >> 1);
     int is_v = (tid >= 24) ? 1 : 0;
+    int cqp_off = is_v ? dpb->second_chroma_qp_off : chroma_qp_off;
+    int qpc_q = c_chroma_qp[clampi(qp_q + cqp_off, 0, 51)];
 
     // Pass 1: Vertical edges (disjoint rows per tid)
     for (int ex4 = 0; ex4 < 4; ex4++) {
         if (ex4 == 0 && mb_x == 0) continue;
         int is_mb_edge = (ex4 == 0);
+        if ((ex4 & 1) && mq->transform_8x8) continue;
         int mb_p = is_mb_edge ? (mb_q - 1) : mb_q;
         const Cu264DecMbMeta *mp = &meta[mb_p];
         int p_intra = (mp->mb_kind != 0);
@@ -3295,7 +3396,7 @@ extern "C" __global__ void k_deblock_dec_diag(
         int alpha = c_alpha[idxA];
         int beta  = c_beta[idxB];
 
-        int qpc_p = is_mb_edge ? c_chroma_qp[clampi(qp_p + chroma_qp_off, 0, 51)] : qpc_q;
+        int qpc_p = is_mb_edge ? c_chroma_qp[clampi(qp_p + cqp_off, 0, 51)] : qpc_q;
         int qpc_av = (qpc_p + qpc_q + 1) >> 1;
         int idxcA = clampi(qpc_av + alpha_off, 0, 51);
         int idxcB = clampi(qpc_av + beta_off, 0, 51);
@@ -3349,6 +3450,7 @@ extern "C" __global__ void k_deblock_dec_diag(
     for (int ey4 = 0; ey4 < 4; ey4++) {
         if (ey4 == 0 && mb_y == 0) continue;
         int is_mb_edge = (ey4 == 0);
+        if ((ey4 & 1) && mq->transform_8x8) continue;
         int mb_p = is_mb_edge ? (mb_q - mb_w) : mb_q;
         const Cu264DecMbMeta *mp = &meta[mb_p];
         int p_intra = (mp->mb_kind != 0);
@@ -3360,7 +3462,7 @@ extern "C" __global__ void k_deblock_dec_diag(
         int alpha = c_alpha[idxA];
         int beta  = c_beta[idxB];
 
-        int qpc_p = is_mb_edge ? c_chroma_qp[clampi(qp_p + chroma_qp_off, 0, 51)] : qpc_q;
+        int qpc_p = is_mb_edge ? c_chroma_qp[clampi(qp_p + cqp_off, 0, 51)] : qpc_q;
         int qpc_av = (qpc_p + qpc_q + 1) >> 1;
         int idxcA = clampi(qpc_av + alpha_off, 0, 51);
         int idxcB = clampi(qpc_av + beta_off, 0, 51);
@@ -3434,22 +3536,27 @@ extern "C" __global__ void k_dec_inter_mb(
     int cw = w >> 1, ch = h >> 1;
     int qp = (int)m->qp;
     int qp_mod = qp % 6, qp_div = qp / 6;
-    int qpc = c_chroma_qp[clampi(qp + chroma_qp_off, 0, 51)];
-    int qpc_mod = qpc % 6, qpc_div = qpc / 6;
+    int qpc_cb = c_chroma_qp[clampi(qp + chroma_qp_off, 0, 51)];
+    int qpc_cr = c_chroma_qp[clampi(qp + dpb->second_chroma_qp_off, 0, 51)];
 
     __shared__ int s_c_dc[8];
     __shared__ int16_t s_c_ac[8][16];
+    __shared__ int s_y_pred[256];
     __shared__ uint32_t s_mask;
     __shared__ uint32_t s_off;
+    __shared__ uint8_t s_t8;
 
     if (tid == 0) {
         s_mask = m->block_mask;
         s_off = m->coeff_offset;
+        s_t8 = m->transform_8x8;
     }
     __syncthreads();
 
     uint32_t mask = s_mask;
     uint32_t coeff_off = s_off;
+    int t8 = (int)s_t8;
+    int luma_slots = t8 ? (4 * __popc(mask & 0x0Fu)) : __popc(mask & 0xFFFFu);
 
     if (tid < 16) {
         int bx4 = ((tid & 1) | ((tid & 4) >> 1));
@@ -3487,15 +3594,22 @@ extern "C" __global__ void k_dec_inter_mb(
             }
         }
 
-        if ((mask >> tid) & 1u) {
-            // Inter slot order: 0..15 Y, 16 Cb_DC, 17 Cr_DC, 18..21 Cb_AC, 22..25 Cr_AC
+        if (t8) {
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                #pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    s_y_pred[(by4 * 4 + r) * 16 + (bx4 * 4 + c)] = pred[r * 4 + c];
+                }
+            }
+        } else if ((mask >> tid) & 1u) {
             int rank = __popc(mask & ((1u << tid) - 1u));
             const int16_t *z = &nz_blocks[(coeff_off + (uint32_t)rank) * 16u];
             int dq[16];
             #pragma unroll
             for (int k = 0; k < 16; k++) {
                 int rc = c_zig[k];
-                dq[rc] = ((int)z[k] * c_V[qp_mod][pos_class(rc)]) << qp_div;
+                dq[rc] = dequant4x4_coeff((int)z[k], qp_mod, qp_div, rc, (int)dpb->s4[3][rc]);
             }
             inverse_dct4x4_add_clip(dq, pred, &rec_y[gy * w + gx], w);
         } else {
@@ -3511,7 +3625,7 @@ extern "C" __global__ void k_dec_inter_mb(
         int b = tid & 3;
         int bit = is_cr ? (20 + b) : (16 + b);
         if ((mask >> bit) & 1u) {
-            int rank = __popc(mask & ((1u << 16) - 1u))
+            int rank = luma_slots
                      + ((mask >> 25) & 1u) + ((mask >> 26) & 1u)
                      + __popc((mask >> 16) & ((1u << (bit - 16)) - 1u));
             const int16_t *z = &nz_blocks[(coeff_off + (uint32_t)rank) * 16u];
@@ -3523,16 +3637,18 @@ extern "C" __global__ void k_dec_inter_mb(
             for (int ci = 0; ci < 2; ci++) {
                 int db = 25 + ci;
                 if ((mask >> db) & 1u) {
-                    int rank = __popc(mask & 0xFFFFu) + ((ci == 1 && ((mask >> 25) & 1u)) ? 1 : 0);
+                    int rank = luma_slots + ((ci == 1 && ((mask >> 25) & 1u)) ? 1 : 0);
                     const int16_t *zd = &nz_blocks[(coeff_off + (uint32_t)rank) * 16u];
                     int q0 = zd[0], q1 = zd[1], q2 = zd[2], q3 = zd[3];
                     int w0 = q0 + q1 + q2 + q3, w1 = q0 - q1 + q2 - q3;
                     int w2 = q0 + q1 - q2 - q3, w3 = q0 - q1 - q2 + q3;
-                    int ls = 16 * c_V[qpc_mod][0];
-                    s_c_dc[ci * 4 + 0] = ((w0 * ls) << qpc_div) >> 5;
-                    s_c_dc[ci * 4 + 1] = ((w1 * ls) << qpc_div) >> 5;
-                    s_c_dc[ci * 4 + 2] = ((w2 * ls) << qpc_div) >> 5;
-                    s_c_dc[ci * 4 + 3] = ((w3 * ls) << qpc_div) >> 5;
+                    int qp_c = ci ? qpc_cr : qpc_cb;
+                    int ls = (int)dpb->s4[4 + ci][0] * c_V[qp_c % 6][0];
+                    int qp_cd = qp_c / 6;
+                    s_c_dc[ci * 4 + 0] = ((w0 * ls) << qp_cd) >> 5;
+                    s_c_dc[ci * 4 + 1] = ((w1 * ls) << qp_cd) >> 5;
+                    s_c_dc[ci * 4 + 2] = ((w2 * ls) << qp_cd) >> 5;
+                    s_c_dc[ci * 4 + 3] = ((w3 * ls) << qp_cd) >> 5;
                 } else {
                     s_c_dc[ci * 4 + 0] = s_c_dc[ci * 4 + 1] = s_c_dc[ci * 4 + 2] = s_c_dc[ci * 4 + 3] = 0;
                 }
@@ -3541,12 +3657,28 @@ extern "C" __global__ void k_dec_inter_mb(
     }
     __syncthreads();
 
-    // Actually let's reconstruct Chroma cleanly using uniform __syncthreads() above!
-    if (tid >= 16 && tid < 24) {
+    if (t8 && tid < 4) {
+        int q = tid;
+        int bx8 = q & 1, by8 = q >> 1;
+        int gx = mb_x * 16 + bx8 * 8, gy = mb_y * 16 + by8 * 8;
+        int pred8[64];
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) pred8[r * 8 + c] = s_y_pred[(by8 * 8 + r) * 16 + (bx8 * 8 + c)];
+        }
+        if ((mask >> q) & 1u) {
+            int rank = 4 * __popc(mask & ((1u << q) - 1u));
+            idct8x8_add_clip(&nz_blocks[(coeff_off + (uint32_t)rank) * 16u], qp_mod, qp_div, dpb->s8[1], pred8, &rec_y[gy * w + gx], w);
+        } else {
+            uint8_t *dst = &rec_y[gy * w + gx];
+            for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) dst[r * w + c] = (uint8_t)pred8[r * 8 + c];
+        }
+    } else if (tid >= 16 && tid < 24) {
         int is_cr = (tid >= 20) ? 1 : 0;
         int b = tid & 3;
         int bx2 = (b & 1) * 2, by2 = (b >> 1) * 2;
         int cgx = mb_x * 8 + bx2 * 2, cgy = mb_y * 8 + by2 * 2;
+        int qp_c = is_cr ? qpc_cr : qpc_cb;
+        int qp_cm = qp_c % 6, qp_cd = qp_c / 6;
         int pred[16];
         #pragma unroll
         for (int r = 0; r < 4; r++) {
@@ -3590,7 +3722,7 @@ extern "C" __global__ void k_dec_inter_mb(
             #pragma unroll
             for (int k = 1; k < 16; k++) {
                 int rc = c_zig[k];
-                dq[rc] = has_ac ? (((int)s_c_ac[tid - 16][k] * c_V[qpc_mod][pos_class(rc)]) << qpc_div) : 0;
+                dq[rc] = has_ac ? dequant4x4_coeff((int)s_c_ac[tid - 16][k], qp_cm, qp_cd, rc, (int)dpb->s4[4 + is_cr][rc]) : 0;
             }
             inverse_dct4x4_add_clip(dq, pred, &dst_c[cgy * cw + cgx], cw);
         } else {
@@ -3695,6 +3827,131 @@ __device__ void pred_intra4x4_block(
     (void)mb_w;
 }
 
+__device__ void pred_intra8x8_block(
+    const uint8_t *rec_y, int w, int mb_x, int mb_y, int bx8, int by8,
+    int mode, int have_l, int have_t, int have_tr, int have_tl, int pred_out[64]
+) {
+    int gx = mb_x * 16 + bx8 * 8;
+    int gy = mb_y * 16 + by8 * 8;
+    int T[16], L[8], TL = 128;
+
+    if (have_t) {
+        const uint8_t *trow = &rec_y[(gy - 1) * w + gx];
+        for (int i = 0; i < 8; i++) T[i] = (int)trow[i];
+        if (have_tr) {
+            for (int i = 0; i < 8; i++) T[8 + i] = (int)trow[8 + i];
+        } else {
+            for (int i = 8; i < 16; i++) T[i] = T[7];
+        }
+    } else {
+        for (int i = 0; i < 16; i++) T[i] = 128;
+    }
+    if (have_l) {
+        for (int i = 0; i < 8; i++) L[i] = (int)rec_y[(gy + i) * w + (gx - 1)];
+    } else {
+        for (int i = 0; i < 8; i++) L[i] = 128;
+    }
+    if (have_tl) {
+        TL = (int)rec_y[(gy - 1) * w + (gx - 1)];
+    }
+
+    int TLF = TL;
+    if (have_tl) {
+        if (have_t && have_l) TLF = (L[0] + 2 * TL + T[0] + 2) >> 2;
+        else if (have_t)      TLF = (3 * TL + T[0] + 2) >> 2;
+        else if (have_l)      TLF = (L[0] + 3 * TL + 2) >> 2;
+    }
+    int TF[16], LF[8];
+    if (have_t) {
+        TF[0] = have_tl ? ((TL + 2 * T[0] + T[1] + 2) >> 2) : ((3 * T[0] + T[1] + 2) >> 2);
+        for (int i = 1; i < 15; i++) TF[i] = (T[i - 1] + 2 * T[i] + T[i + 1] + 2) >> 2;
+        TF[15] = (T[14] + 3 * T[15] + 2) >> 2;
+    } else {
+        for (int i = 0; i < 16; i++) TF[i] = 128;
+    }
+    if (have_l) {
+        LF[0] = have_tl ? ((TL + 2 * L[0] + L[1] + 2) >> 2) : ((3 * L[0] + L[1] + 2) >> 2);
+        for (int i = 1; i < 7; i++) LF[i] = (L[i - 1] + 2 * L[i] + L[i + 1] + 2) >> 2;
+        LF[7] = (L[6] + 3 * L[7] + 2) >> 2;
+    } else {
+        for (int i = 0; i < 8; i++) LF[i] = 128;
+    }
+
+    int d8[17] = {
+        LF[7], LF[6], LF[5], LF[4], LF[3], LF[2], LF[1], LF[0], TLF,
+        TF[0], TF[1], TF[2], TF[3], TF[4], TF[5], TF[6], TF[7]
+    };
+
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            int val = 128;
+            if (mode == 0) {
+                val = TF[x];
+            } else if (mode == 1) {
+                val = LF[y];
+            } else if (mode == 2) {
+                if (have_t && have_l) {
+                    int s = 0;
+                    for (int i = 0; i < 8; i++) s += TF[i] + LF[i];
+                    val = (s + 8) >> 4;
+                } else if (have_t) {
+                    int s = 0;
+                    for (int i = 0; i < 8; i++) s += TF[i];
+                    val = (s + 4) >> 3;
+                } else if (have_l) {
+                    int s = 0;
+                    for (int i = 0; i < 8; i++) s += LF[i];
+                    val = (s + 4) >> 3;
+                } else {
+                    val = 128;
+                }
+            } else if (mode == 3) {
+                if (x == 7 && y == 7) val = (TF[14] + 3 * TF[15] + 2) >> 2;
+                else {
+                    int s = x + y;
+                    val = (TF[s] + 2 * TF[s + 1] + TF[s + 2] + 2) >> 2;
+                }
+            } else if (mode == 4) {
+                int idx = 8 + x - y;
+                val = (d8[idx - 1] + 2 * d8[idx] + d8[idx + 1] + 2) >> 2;
+            } else if (mode == 5) {
+                int zVR = 2 * x - y;
+                if (zVR >= 0 && (zVR & 1) == 0) {
+                    int k = 8 + (zVR >> 1);
+                    val = (d8[k] + d8[k + 1] + 1) >> 1;
+                } else if (zVR > 0) {
+                    int k = 9 + (zVR >> 1);
+                    val = (d8[k - 1] + 2 * d8[k] + d8[k + 1] + 2) >> 2;
+                } else {
+                    val = (d8[8 + zVR] + 2 * d8[8 + zVR + 1] + d8[8 + zVR + 2] + 2) >> 2;
+                }
+            } else if (mode == 6) {
+                int zHD = 2 * y - x;
+                if (zHD >= 0 && (zHD & 1) == 0) {
+                    int k = 8 - (zHD >> 1);
+                    val = (d8[k] + d8[k - 1] + 1) >> 1;
+                } else if (zHD > 0) {
+                    int k = 7 - (zHD >> 1);
+                    val = (d8[k + 1] + 2 * d8[k] + d8[k - 1] + 2) >> 2;
+                } else {
+                    val = (d8[7 - zHD - 1] + 2 * d8[7 - zHD] + d8[7 - zHD + 1] + 2) >> 2;
+                }
+            } else if (mode == 7) {
+                int k = x + (y >> 1);
+                if ((y & 1) == 0) val = (TF[k] + TF[k + 1] + 1) >> 1;
+                else val = (TF[k] + 2 * TF[k + 1] + TF[k + 2] + 2) >> 2;
+            } else if (mode == 8) {
+                int zHU = x + 2 * y;
+                if (zHU > 13) val = LF[7];
+                else if (zHU == 13) val = (LF[6] + 3 * LF[7] + 2) >> 2;
+                else if ((zHU & 1) == 0) val = (LF[zHU >> 1] + LF[(zHU >> 1) + 1] + 1) >> 1;
+                else val = (LF[zHU >> 1] + 2 * LF[(zHU >> 1) + 1] + LF[(zHU >> 1) + 2] + 2) >> 2;
+            }
+            pred_out[y * 8 + x] = val;
+        }
+    }
+}
+
 extern "C" __global__ void k_dec_intra_diag(
     uint8_t * __restrict__ rec_y,
     uint8_t * __restrict__ rec_u,
@@ -3702,7 +3959,8 @@ extern "C" __global__ void k_dec_intra_diag(
     const Cu264DecMbMeta * __restrict__ meta,
     const int16_t * __restrict__ nz_blocks,
     const uint8_t * __restrict__ pcm_buf,
-    int w, int mb_w, int mb_h, int step, int chroma_qp_off
+    int w, int mb_w, int mb_h, int step, int chroma_qp_off,
+    const Cu264DecDpbPtrs * __restrict__ dpb
 ) {
     int k_idx = blockIdx.x;
     int y_min = step - (mb_w - 1);
@@ -3734,10 +3992,12 @@ extern "C" __global__ void k_dec_intra_diag(
 
     int qp = (int)m->qp;
     int qp_mod = qp % 6, qp_div = qp / 6;
-    int qpc = c_chroma_qp[clampi(qp + chroma_qp_off, 0, 51)];
-    int qpc_mod = qpc % 6, qpc_div = qpc / 6;
+    int qpc_cb = c_chroma_qp[clampi(qp + chroma_qp_off, 0, 51)];
+    int qpc_cr = c_chroma_qp[clampi(qp + dpb->second_chroma_qp_off, 0, 51)];
     uint32_t mask = m->block_mask;
     uint32_t coeff_off = m->coeff_offset;
+    int t8 = (int)m->transform_8x8;
+    int luma_slots = t8 ? (4 * __popc(mask & 0x0Fu)) : (((mask >> 24) & 1u) + __popc(mask & 0xFFFFu));
 
     int cip = (m->constrained_intra != 0);
     int mb_have_l  = (mb_x > 0) && (!cip || meta[mb_idx - 1].mb_kind != 0);
@@ -3838,17 +4098,18 @@ extern "C" __global__ void k_dec_intra_diag(
         for (int ci = 0; ci < 2; ci++) {
             int db = 25 + ci;
             if ((mask >> db) & 1u) {
-                // Slot order in dec nz_blocks: bit24(Y_DC), bits0..15(Y_AC), bit25(Cb_DC), bit26(Cr_DC), bits16..23(C_AC)
-                int rank = ((mask >> 24) & 1u) + __popc(mask & 0xFFFFu) + ((ci == 1 && ((mask >> 25) & 1u)) ? 1 : 0);
+                int rank = luma_slots + ((ci == 1 && ((mask >> 25) & 1u)) ? 1 : 0);
                 const int16_t *zd = &nz_blocks[(coeff_off + (uint32_t)rank) * 16u];
                 int q0 = zd[0], q1 = zd[1], q2 = zd[2], q3 = zd[3];
                 int w0 = q0 + q1 + q2 + q3, w1 = q0 - q1 + q2 - q3;
                 int w2 = q0 + q1 - q2 - q3, w3 = q0 - q1 - q2 + q3;
-                int ls = 16 * c_V[qpc_mod][0];
-                s_c_dc[ci * 4 + 0] = ((w0 * ls) << qpc_div) >> 5;
-                s_c_dc[ci * 4 + 1] = ((w1 * ls) << qpc_div) >> 5;
-                s_c_dc[ci * 4 + 2] = ((w2 * ls) << qpc_div) >> 5;
-                s_c_dc[ci * 4 + 3] = ((w3 * ls) << qpc_div) >> 5;
+                int qp_c = ci ? qpc_cr : qpc_cb;
+                int ls = (int)dpb->s4[1 + ci][0] * c_V[qp_c % 6][0];
+                int qp_cd = qp_c / 6;
+                s_c_dc[ci * 4 + 0] = ((w0 * ls) << qp_cd) >> 5;
+                s_c_dc[ci * 4 + 1] = ((w1 * ls) << qp_cd) >> 5;
+                s_c_dc[ci * 4 + 2] = ((w2 * ls) << qp_cd) >> 5;
+                s_c_dc[ci * 4 + 3] = ((w3 * ls) << qp_cd) >> 5;
             } else {
                 s_c_dc[ci * 4 + 0] = s_c_dc[ci * 4 + 1] = s_c_dc[ci * 4 + 2] = s_c_dc[ci * 4 + 3] = 0;
             }
@@ -3891,7 +4152,7 @@ extern "C" __global__ void k_dec_intra_diag(
                 #pragma unroll
                 for (int k = 0; k < 16; k++) qdc[c_zig[k]] = (int)zdc[k];
                 hadamard4x4_inv(qdc, w_h);
-                int ls = 16 * c_V[qp_mod][0];
+                int ls = (int)dpb->s4[0][0] * c_V[qp_mod][0];
                 #pragma unroll
                 for (int i = 0; i < 16; i++) {
                     if (qp_div >= 6) s_y_dc[i] = (w_h[i] * ls) << (qp_div - 6);
@@ -3916,20 +4177,22 @@ extern "C" __global__ void k_dec_intra_diag(
         for (int r = 0; r < 4; r++) {
             for (int c = 0; c < 4; c++) pred[r * 4 + c] = (int)p_arr[(c_by + r) * 8 + (c_bx + c)];
         }
+        int qp_c = is_cr ? qpc_cr : qpc_cb;
+        int qp_cm = qp_c % 6, qp_cd = qp_c / 6;
         int bit = is_cr ? (20 + cb) : (16 + cb);
         int has_ac = (mask >> bit) & 1u;
         int dc_v = s_c_dc[is_cr * 4 + cb];
         if (has_ac || dc_v != 0) {
             int dq[16];
             dq[0] = dc_v;
-            int rank = ((mask >> 24) & 1u) + __popc(mask & 0xFFFFu)
+            int rank = luma_slots
                      + ((mask >> 25) & 1u) + ((mask >> 26) & 1u)
                      + __popc((mask >> 16) & ((1u << (bit - 16)) - 1u));
             const int16_t *z = has_ac ? &nz_blocks[(coeff_off + (uint32_t)rank) * 16u] : (const int16_t *)0;
             #pragma unroll
             for (int k = 1; k < 16; k++) {
                 int rc = c_zig[k];
-                dq[rc] = has_ac ? (((int)z[k] * c_V[qpc_mod][pos_class(rc)]) << qpc_div) : 0;
+                dq[rc] = has_ac ? dequant4x4_coeff((int)z[k], qp_cm, qp_cd, rc, (int)dpb->s4[1 + is_cr][rc]) : 0;
             }
             inverse_dct4x4_add_clip(dq, pred, &dst_c[c_gy * cw + c_gx], cw);
         } else {
@@ -3938,7 +4201,7 @@ extern "C" __global__ void k_dec_intra_diag(
         }
     }
 
-    // Luma Reconstruction: I_16x16 (parallel 0..15) OR I_4x4 (sequential 0..15 in Z-order on thread 0)
+    // Luma Reconstruction: I_16x16 (parallel 0..15), I_8x8 (0..3 sequential), OR I_4x4 (0..15 sequential)
     if (m->mb_kind == 1) {
         if (tid < 16) {
             int bx4 = ((tid & 1) | ((tid & 4) >> 1));
@@ -3956,13 +4219,32 @@ extern "C" __global__ void k_dec_intra_diag(
                 #pragma unroll
                 for (int k = 1; k < 16; k++) {
                     int rc = c_zig[k];
-                    dq[rc] = ((int)z[k] * c_V[qp_mod][pos_class(rc)]) << qp_div;
+                    dq[rc] = dequant4x4_coeff((int)z[k], qp_mod, qp_div, rc, (int)dpb->s4[0][rc]);
                 }
             } else {
                 #pragma unroll
                 for (int k = 1; k < 16; k++) dq[c_zig[k]] = 0;
             }
             inverse_dct4x4_add_clip(dq, pred, &rec_y[gy * w + gx], w);
+        }
+    } else if (m->mb_kind == 2 && t8 && tid == 0) {
+        for (int q = 0; q < 4; q++) {
+            int bx8 = q & 1, by8 = q >> 1;
+            int have_l = (bx8 > 0) ? 1 : mb_have_l;
+            int have_t = (by8 > 0) ? 1 : mb_have_t;
+            int have_tr = (by8 == 0) ? ((bx8 == 0) ? mb_have_t : mb_have_tr) : ((bx8 == 0) ? 1 : 0);
+            int have_tl = (bx8 > 0 && by8 > 0) ? 1 : ((bx8 == 0 && by8 > 0) ? mb_have_l : ((bx8 > 0 && by8 == 0) ? mb_have_t : mb_have_tl));
+            int pred8[64];
+            pred_intra8x8_block(rec_y, w, mb_x, mb_y, bx8, by8, (int)m->intra4x4_modes[q * 4],
+                                have_l, have_t, have_tr, have_tl, pred8);
+            int gx = mb_x * 16 + bx8 * 8, gy = mb_y * 16 + by8 * 8;
+            if ((mask >> q) & 1u) {
+                int rank = 4 * __popc(mask & ((1u << q) - 1u));
+                idct8x8_add_clip(&nz_blocks[(coeff_off + (uint32_t)rank) * 16u], qp_mod, qp_div, dpb->s8[0], pred8, &rec_y[gy * w + gx], w);
+            } else {
+                uint8_t *dst = &rec_y[gy * w + gx];
+                for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) dst[r * w + c] = (uint8_t)pred8[r * 8 + c];
+            }
         }
     } else if (m->mb_kind == 2 && tid == 0) {
         // I_4x4: iterate 16 blocks strictly in H.264 Z-order 0..15 so each reconstructed block feeds next!
@@ -3997,7 +4279,7 @@ extern "C" __global__ void k_dec_intra_diag(
                 #pragma unroll
                 for (int k = 0; k < 16; k++) {
                     int rc = c_zig[k];
-                    dq[rc] = ((int)z[k] * c_V[qp_mod][pos_class(rc)]) << qp_div;
+                    dq[rc] = dequant4x4_coeff((int)z[k], qp_mod, qp_div, rc, (int)dpb->s4[0][rc]);
                 }
                 inverse_dct4x4_add_clip(dq, pred, &rec_y[gy * w + gx], w);
             } else {

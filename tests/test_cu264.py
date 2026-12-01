@@ -362,7 +362,11 @@ def run_cu264_encoder_test(enable_deblock: int, preset: str = "medium", profile:
     return h264_path, dec_ff
 
 
-def make_x264_stream(out_path: Path, w: int, h: int, refs: int, deblock: bool, profile: str = "baseline", weightp: int = 0, fade: bool = False):
+def make_x264_stream(
+    out_path: Path, w: int, h: int, refs: int, deblock: bool,
+    profile: str = "baseline", weightp: int = 0, fade: bool = False,
+    coder: int | None = None, cqm: str | None = None,
+):
     # Generate 24 complex test frames (textured noise + moving boxes + flash or fade) encoded by libx264!
     raw_path = out_path.with_suffix(".yuv")
     yy, xx = np.mgrid[0:h, 0:w]
@@ -386,8 +390,10 @@ def make_x264_stream(out_path: Path, w: int, h: int, refs: int, deblock: bool, p
                 frame_v = ((yy[::2, ::2] * 2 + i * 3) & 0xFF).astype(np.uint8)
             f.write(frame_y.tobytes() + frame_u.tobytes() + frame_v.tobytes())
 
-    cabac = 1 if profile == "main" else 0
+    cabac = (1 if profile in ("main", "high") else 0) if coder is None else coder
     x264_params = f"bframes=0:cabac={cabac}:ref={refs}:deblock={1 if deblock else 0}:weightp={weightp}"
+    if cqm:
+        x264_params += f":cqm={cqm}"
     subprocess.run([
         "ffmpeg", "-hide_banner", "-v", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-r", "30", "-i", str(raw_path),
@@ -449,6 +455,15 @@ def main():
     x264_m3 = TMPD / ("test_x264_main_360_weightp2.h264")
     make_x264_stream(x264_m3, 640, 360, refs=3, deblock=True, profile="main", weightp=2, fade=True)
     verify_bitexact("libx264_main_640x360_weightp2_fade", x264_m3, 640, 360)
+
+    # High Profile (8x8 transforms, 8x8 intra + filtering, custom scaling matrices, CABAC & CAVLC)
+    x264_h1 = TMPD / ("test_x264_high_720_8x8_jvt_weightp2.h264")
+    make_x264_stream(x264_h1, 1280, 720, refs=3, deblock=True, profile="high", weightp=2, fade=True, cqm="jvt")
+    verify_bitexact("libx264_high_720p_8x8_jvt_weightp2", x264_h1, 1280, 720)
+
+    x264_h2 = TMPD / ("test_x264_high_360_cavlc_8x8.h264")
+    make_x264_stream(x264_h2, 640, 360, refs=2, deblock=True, profile="high", weightp=0, coder=0)
+    verify_bitexact("libx264_high_640x360_cavlc_8x8", x264_h2, 640, 360)
 
     # Tier 1 API & Pipe Tests: YUV420p byte-identical vs NV12 + Y4M/stdin/stdout streaming roundtrip
     assert LIB.cu264_device_count() >= 1

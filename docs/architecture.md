@@ -50,6 +50,7 @@ All conformance tests verify 0 `ffmpeg` decode errors and exact pixel equality (
 - `libx264_baseline_640x360_crop_refs3_deblock` (`640×360` cropped from `368`, 24 frames, `refs=3`, deblocking ON)
 - `cu264_self_main_medium` & `cu264_self_main_superfast` (`1280×720`, 60 frames each, Main Profile `CABAC`)
 - `libx264_main_720p_refs3_deblock`, `libx264_main_640x360_crop_nodeblock`, & `libx264_main_640x360_weightp2_fade` (`profile=main`, `CABAC`, `refs=3`, `P_8x8`, explicit weighted P prediction)
+- `libx264_high_720p_8x8_jvt_weightp2` & `libx264_high_640x360_cavlc_8x8` (`profile=high`, `8×8` IDCT, filtered `I_8x8`, JVT scaling matrices, CABAC & CAVLC)
 
 ---
 

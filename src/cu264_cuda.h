@@ -216,14 +216,14 @@ typedef struct {
     uint8_t  chroma_mode;       /* 0=DC, 1=H, 2=V, 3=Plane */
     uint8_t  qp;                /* Luma QP (0..51; 0 for I_PCM) */
     uint8_t  constrained_intra; /* PPS constrained_intra_pred_flag */
-    uint8_t  pad;
+    uint8_t  transform_8x8;     /* 1 = High Profile 8x8 luma transform */
     uint16_t luma_nz_mask;      /* bits 0..15 (H.264 Z-order 4x4 luma block has non-zero coeff) */
     uint8_t  intra4x4_modes[16];/* H.264 Z-order 0..15 modes (0..8) */
     int16_t  mvx[16];           /* H.264 Z-order 0..15 quarter-pel MVs */
     int16_t  mvy[16];
     int8_t   ref_idx[16];       /* H.264 Z-order 0..15 ref_list_l0 idx (-1 if unavailable/intra) */
     uint8_t  ref_dpb[16];       /* H.264 Z-order 0..15 resolved DPB slot (0xFF if intra) for deblock */
-    uint32_t block_mask;        /* bits 0..26 coded blocks stored in nz_blocks[] (order: 24, 0..15, 25, 26, 16..23) */
+    uint32_t block_mask;        /* transform_8x8? 0..3:Y8, 25:CbDC, 26:CrDC, 16..23:C_AC : 24,0..15,25,26,16..23 */
     uint32_t coeff_offset;      /* slot index in nz_blocks[], OR pcm_idx in pcm_buf[] for I_PCM */
 } Cu264DecMbMeta;               /* sizeof == 128 */
 
@@ -238,7 +238,9 @@ typedef struct {
     int32_t  weighted_flag;
     int32_t  luma_denom;
     int32_t  chroma_denom;
-    int32_t  pad;
+    int32_t  second_chroma_qp_off;
+    uint8_t  s4[6][16];         /* 4x4 raster scaling matrices: 0..2 Intra Y/Cb/Cr, 3..5 Inter Y/Cb/Cr */
+    uint8_t  s8[2][64];         /* 8x8 raster scaling matrices: 0 Intra Y, 1 Inter Y */
 } Cu264DecDpbPtrs;
 
 #endif /* CU264_CUDA_H */

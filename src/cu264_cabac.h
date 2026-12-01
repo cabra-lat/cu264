@@ -18,13 +18,29 @@ enum {
     CU264_CABAC_CAT_I16_AC    = 1,
     CU264_CABAC_CAT_LUMA_4X4  = 2,
     CU264_CABAC_CAT_CHROMA_DC = 3,
-    CU264_CABAC_CAT_CHROMA_AC = 4
+    CU264_CABAC_CAT_CHROMA_AC = 4,
+    CU264_CABAC_CAT_LUMA_8X8  = 5
 };
 
 static const uint16_t g_cabac_cbf_base[5]      = {  85,  89,  93,  97, 101 };
-static const uint16_t g_cabac_sig_base[5]      = { 105, 120, 134, 149, 152 };
-static const uint16_t g_cabac_last_base[5]     = { 166, 181, 195, 210, 213 };
-static const uint16_t g_cabac_abs_base[5]      = { 227, 237, 247, 257, 266 };
+static const uint16_t g_cabac_sig_base[6]      = { 105, 120, 134, 149, 152, 402 };
+static const uint16_t g_cabac_last_base[6]     = { 166, 181, 195, 210, 213, 417 };
+static const uint16_t g_cabac_abs_base[6]      = { 227, 237, 247, 257, 266, 426 };
+
+/* ITU-T Table 9-43 frame 8x8 context index increments for scan idx 0..62 */
+static const uint8_t g_cabac_sig8_ctx[63] = {
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5,
+    4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9,10, 9, 8, 7,
+    7, 6,11,12,13,11, 6, 7, 8, 9,14,10, 9, 8, 6,11,
+    12,13,11, 6, 9,14,10, 9,11,12,13,11,14,10,12
+};
+
+static const uint8_t g_cabac_last8_ctx[63] = {
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4,
+    5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8
+};
 
 /* Node state 0..3 => numEq1=0..3 (gt1==0); 4..7 => gt1>=1 (min(4, gt1)+3) */
 static const uint8_t g_cabac_abs_eq1_ctx[8]    = { 1, 2, 3, 4, 0, 0, 0, 0 };
@@ -41,6 +57,16 @@ static const uint8_t g_cabac_abs_next[2][8]    = {
  * ITU-T H.264 §9.3.1.1 initialization:
  * Packed state byte = (pStateIdx << 1) | valMPS.
  */
+static inline uint8_t cu264_cabac_pre_state(int m, int n, int qp) {
+    int prod = m * qp;
+    /* Arithmetic shift right by 4 (floor division by 16) matching §9.3.1.1 */
+    int scaled = (prod >= 0) ? (prod >> 4) : -(((-prod) + 15) >> 4);
+    int pre = scaled + n;
+    if (pre < 1) pre = 1;
+    if (pre > 126) pre = 126;
+    return (pre <= 63) ? (uint8_t)((63 - pre) << 1) : (uint8_t)(((pre - 64) << 1) | 1);
+}
+
 static inline void cu264_cabac_init_states(
     uint8_t state[276], int is_i_slice, int cabac_init_idc, int slice_qp
 ) {
@@ -51,17 +77,21 @@ static inline void cu264_cabac_init_states(
     const int8_t (*tab)[2] = is_i_slice ? g_cabac_init_i : g_cabac_init_p[idc];
 
     for (int i = 0; i < 276; i++) {
-        int prod = (int)tab[i][0] * qp;
-        /* Arithmetic shift right by 4 (floor division by 16) matching §9.3.1.1 */
-        int scaled = (prod >= 0) ? (prod >> 4) : -(((-prod) + 15) >> 4);
-        int pre = scaled + (int)tab[i][1];
-        if (pre < 1) pre = 1;
-        if (pre > 126) pre = 126;
-        if (pre <= 63) {
-            state[i] = (uint8_t)((63 - pre) << 1);
-        } else {
-            state[i] = (uint8_t)(((pre - 64) << 1) | 1);
-        }
+        state[i] = cu264_cabac_pre_state((int)tab[i][0], (int)tab[i][1], qp);
+    }
+}
+
+static inline void cu264_cabac_init_states_hp(
+    uint8_t state[436], int is_i_slice, int cabac_init_idc, int slice_qp
+) {
+    cu264_cabac_init_states(state, is_i_slice, cabac_init_idc, slice_qp);
+    int qp = slice_qp;
+    if (qp < 0) qp = 0;
+    if (qp > 51) qp = 51;
+    int idc = (cabac_init_idc < 0 || cabac_init_idc > 2) ? 0 : cabac_init_idc;
+    const int8_t (*tab8)[2] = is_i_slice ? g_cabac_init_i_8x8 : g_cabac_init_p_8x8[idc];
+    for (int i = 0; i < 37; i++) {
+        state[399 + i] = cu264_cabac_pre_state((int)tab8[i][0], (int)tab8[i][1], qp);
     }
 }
 
