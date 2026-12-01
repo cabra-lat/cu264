@@ -1,6 +1,6 @@
 # cu264 — CUDA Compute H.264 Codec (Zero NVENC)
 
-**Software-free CUDA compute H.264 Constrained Baseline encoder & decoder for NVIDIA GPUs without NVENC/NVDEC**
+**Software-free CUDA compute H.264 encoder & decoder for NVIDIA GPUs without NVENC/NVDEC (Constrained Baseline CAVLC & Main Profile CABAC)**
 
 `cu264` runs H.264 encoding and decoding directly on CUDA shader cores (`sm_50+`, driver R470+) with **zero CUDA Toolkit runtime dependencies** and **bit-exact decoding (`max_diff = 0` vs `ffmpeg`)**. Ideal for NVENC-less GPUs such as **GeForce 940MX, MX150, MX250, MX350, MX450, and GT 1030**, or freeing CPU cores on low-power laptops.
 
@@ -66,4 +66,4 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Releas
 | [**C API & Zero-Copy Reference**](docs/c-api-and-zero-copy.md) | [`include/cu264.h`](include/cu264.h), `Cu264DevInput` / `Cu264DecDevFrame`, CMake/MSVC/pkg-config |
 | [**Architecture & Conformance**](docs/architecture.md) | 16 `sm_50` CUDA kernels, persistent wavefront scheduling, overlapped CAVLC, test suite |
 
-See [`ROADMAP.md`](ROADMAP.md) for planned H.264 profiles (Decoder Main/High, Encoder CABAC & Constrained High), [`CONTRIBUTING.md`](CONTRIBUTING.md) to contribute, and [`LICENSE`](LICENSE) (**GPL-2.0-or-later**).
+See [`ROADMAP.md`](ROADMAP.md) for H.264 profile status (Constrained Baseline CAVLC & Main Profile CABAC shipped; Constrained High `8×8` transforms & decoder B-frames next), [`CONTRIBUTING.md`](CONTRIBUTING.md) to contribute, and [`LICENSE`](LICENSE) (**GPL-2.0-or-later**).

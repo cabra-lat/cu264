@@ -33,7 +33,7 @@ MODULE_EXPORT const char *obs_module_name(void) {
 }
 
 MODULE_EXPORT const char *obs_module_description(void) {
-    return "Standalone CUDA compute H.264 Constrained Baseline encoder (zero NVENC)";
+    return "Standalone CUDA compute H.264 encoder (Baseline CAVLC & Main CABAC, zero NVENC)";
 }
 
 typedef struct {
@@ -62,6 +62,7 @@ static void obs_cu264_defaults(obs_data_t *settings) {
     obs_data_set_default_int(settings, "bitrate", 6000);
     obs_data_set_default_int(settings, "keyint_sec", 2);
     obs_data_set_default_string(settings, "preset", "superfast");
+    obs_data_set_default_string(settings, "profile", "baseline");
     obs_data_set_default_int(settings, "device_id", -1);
 }
 
@@ -80,6 +81,12 @@ static obs_properties_t *obs_cu264_properties(void *unused) {
     for (int i = 0; presets[i]; i++) {
         obs_property_list_add_string(preset, presets[i], presets[i]);
     }
+
+    obs_property_t *profile = obs_properties_add_list(
+        props, "profile", "Profile", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
+    );
+    obs_property_list_add_string(profile, "baseline (Constrained Baseline, CAVLC)", "baseline");
+    obs_property_list_add_string(profile, "main (Main Profile, CABAC)", "main");
 
     obs_properties_add_int(props, "device_id", "CUDA Device ID (-1 = auto)", -1, 16, 1);
     return props;
@@ -122,10 +129,12 @@ static void *obs_cu264_create(obs_data_t *settings, obs_encoder_t *encoder) {
     ctx->keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
     ctx->device_id = (int)obs_data_get_int(settings, "device_id");
     const char *preset = obs_data_get_string(settings, "preset");
+    const char *profile = obs_data_get_string(settings, "profile");
 
     Cu264EncConfig cfg;
     cu264_enc_config_default(&cfg, ctx->width, ctx->height, ctx->fps, ctx->bitrate);
     if (preset && *preset) (void)cu264_enc_config_preset(&cfg, preset);
+    if (profile && *profile) (void)cu264_enc_config_profile(&cfg, profile);
     cfg.gop_size = (ctx->keyint_sec > 0) ? (ctx->keyint_sec * ctx->fps) : ctx->fps;
     cfg.device_id = ctx->device_id;
 

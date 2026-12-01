@@ -140,6 +140,52 @@ def test_nv12_and_i420_roundtrip():
     print("[PASS] py_nv12_and_i420_roundtrip: bit-exact parity & ffmpeg clean decode")
 
 
+def test_main_profile_cabac_roundtrip():
+    w, h, n = 640, 360, 10
+    yy, xx = np.mgrid[0:h, 0:w]
+    bs = bytearray()
+    dec_frames = []
+    with cu264.Encoder(w, h, fps=30, bitrate_kbps=3500, preset="medium", profile="main") as enc_nv, \
+         cu264.Encoder(w, h, fps=30, bitrate_kbps=3500, preset="medium", profile="main") as enc_i420, \
+         cu264.Decoder() as dec:
+        for f in range(n):
+            y = ((xx * 3 + f * 11 + yy * 2) & 0xFF).astype(np.uint8)
+            u = np.full((h // 2, w // 2), (96 + f * 2) & 0xFF, dtype=np.uint8)
+            v = np.full((h // 2, w // 2), (152 - f * 2) & 0xFF, dtype=np.uint8)
+            uv = np.empty((h // 2, w), dtype=np.uint8)
+            uv[:, 0::2] = u
+            uv[:, 1::2] = v
+
+            force_idr = (f == 5)
+            b1, s1 = enc_nv.encode_nv12(y, uv, force_idr=force_idr)
+            b2, s2 = enc_i420.encode_yuv420p(y, u, v, force_idr=force_idr)
+            assert b1 == b2 and s1.is_idr == (f in (0, 5)) and s2.is_idr == s1.is_idr
+            bs.extend(b1)
+
+            fr = dec.decode_au(b1)
+            assert fr is not None and fr.width == w and fr.height == h
+            assert psnr(y, fr.y) > 35.0
+            dec_frames.append(fr.nv12)
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "py_main.h264"
+        p.write_bytes(bytes(bs))
+        prof = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=profile", "-of", "csv=p=0", str(p)],
+            text=True,
+        ).strip()
+        assert "Main" in prof, f"Expected Main profile, got {prof!r}"
+        raw = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(p), "-f", "rawvideo", "-pix_fmt", "nv12", "-",
+        ])
+        fsz = w * h * 3 // 2
+        assert len(raw) == n * fsz
+        for i in range(n):
+            ff = np.frombuffer(raw[i * fsz:(i + 1) * fsz], dtype=np.uint8).reshape(h + h // 2, w)
+            assert np.array_equal(dec_frames[i], ff), f"Python Main CABAC frame {i} mismatch vs ffmpeg"
+    print("[PASS] py_main_profile_cabac_roundtrip: Main Profile NV12/I420 parity & bit-exact decode")
+
+
 def test_zero_copy_gpu_cuda_array_and_dlpack():
     w, h = 640, 360
     pitch = w * 4 + 64
@@ -195,6 +241,7 @@ def main():
         return
     test_probe_and_errors()
     test_nv12_and_i420_roundtrip()
+    test_main_profile_cabac_roundtrip()
     test_zero_copy_gpu_cuda_array_and_dlpack()
     print("[ALL PASS] cu264 Python bindings verified cleanly!")
 

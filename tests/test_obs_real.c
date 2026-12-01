@@ -59,6 +59,8 @@ int main(int argc, char **argv) {
     REQUIRE(obs_data_get_int(defs, "device_id") == -1);
     const char *def_preset = obs_data_get_string(defs, "preset");
     REQUIRE(def_preset != NULL && strcmp(def_preset, "superfast") == 0);
+    const char *def_profile = obs_data_get_string(defs, "profile");
+    REQUIRE(def_profile != NULL && strcmp(def_profile, "baseline") == 0);
     obs_data_release(defs);
 
     obs_properties_t *props = obs_get_encoder_properties("cu264_h264");
@@ -73,6 +75,13 @@ int main(int argc, char **argv) {
     const char *p1 = obs_property_list_item_string(preset_prop, 1);
     REQUIRE(p0 != NULL && strcmp(p0, "ultrafast") == 0);
     REQUIRE(p1 != NULL && strcmp(p1, "superfast") == 0);
+    obs_property_t *prof_prop = obs_properties_get(props, "profile");
+    REQUIRE(prof_prop != NULL);
+    REQUIRE(obs_property_get_type(prof_prop) == OBS_PROPERTY_LIST);
+    const char *pr0 = obs_property_list_item_string(prof_prop, 0);
+    const char *pr1 = obs_property_list_item_string(prof_prop, 1);
+    REQUIRE(pr0 != NULL && strcmp(pr0, "baseline") == 0);
+    REQUIRE(pr1 != NULL && strcmp(pr1, "main") == 0);
     obs_properties_destroy(props);
 
     obs_shutdown();

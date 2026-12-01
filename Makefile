@@ -13,7 +13,7 @@ PKGDIR   ?= $(LIBDIR)/pkgconfig
 
 SRCS = src/cu264_common.c src/cu264_enc.c src/cu264_dec.c
 OBJS = $(SRCS:.c=.o)
-DEPS = include/cu264.h src/cu264_cuda.h src/cu264_tables.h src/cu264_ptx.h
+DEPS = include/cu264.h src/cu264_cuda.h src/cu264_tables.h src/cu264_cabac_tables.h src/cu264_cabac.h src/cu264_ptx.h
 
 ifeq ($(OS),Windows_NT)
   TARGET ?= windows

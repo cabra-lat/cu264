@@ -25,6 +25,7 @@ typedef struct _GstCu264Enc {
 
     guint bitrate_kbps;
     gchar *preset;
+    gchar *profile;
     gint gop_size;
     gint device_id;
     gboolean deblock;
@@ -43,6 +44,7 @@ enum {
     ENC_PROP_0,
     ENC_PROP_BITRATE,
     ENC_PROP_PRESET,
+    ENC_PROP_PROFILE,
     ENC_PROP_GOP_SIZE,
     ENC_PROP_DEVICE_ID,
     ENC_PROP_DEBLOCK,
@@ -65,7 +67,7 @@ static GstStaticPadTemplate enc_src_template = GST_STATIC_PAD_TEMPLATE(
         "video/x-h264, "
         "stream-format = (string) byte-stream, "
         "alignment = (string) au, "
-        "profile = (string) constrained-baseline"
+        "profile = (string) { constrained-baseline, main }"
     )
 );
 
@@ -84,6 +86,8 @@ static void gst_cu264_enc_finalize(GObject *obj) {
     }
     g_free(self->preset);
     self->preset = NULL;
+    g_free(self->profile);
+    self->profile = NULL;
     G_OBJECT_CLASS(gst_cu264_enc_parent_class)->finalize(obj);
 }
 
@@ -97,6 +101,10 @@ static void gst_cu264_enc_set_property(GObject *obj, guint prop_id, const GValue
     case ENC_PROP_PRESET:
         g_free(self->preset);
         self->preset = g_value_dup_string(val);
+        break;
+    case ENC_PROP_PROFILE:
+        g_free(self->profile);
+        self->profile = g_value_dup_string(val);
         break;
     case ENC_PROP_GOP_SIZE:
         self->gop_size = g_value_get_int(val);
@@ -127,6 +135,7 @@ static void gst_cu264_enc_get_property(GObject *obj, guint prop_id, GValue *val,
     switch (prop_id) {
     case ENC_PROP_BITRATE:   g_value_set_uint(val, self->bitrate_kbps); break;
     case ENC_PROP_PRESET:    g_value_set_string(val, self->preset); break;
+    case ENC_PROP_PROFILE:   g_value_set_string(val, self->profile); break;
     case ENC_PROP_GOP_SIZE:  g_value_set_int(val, self->gop_size); break;
     case ENC_PROP_DEVICE_ID: g_value_set_int(val, self->device_id); break;
     case ENC_PROP_DEBLOCK:   g_value_set_boolean(val, self->deblock); break;
@@ -174,6 +183,9 @@ static gboolean gst_cu264_enc_set_format(GstVideoEncoder *encoder, GstVideoCodec
     if (self->preset && cu264_enc_config_preset(&cfg, self->preset) != 0) {
         GST_WARNING_OBJECT(self, "Unknown preset '%s', using medium", self->preset);
     }
+    if (self->profile && cu264_enc_config_profile(&cfg, self->profile) != 0) {
+        GST_WARNING_OBJECT(self, "Unknown profile '%s', using baseline", self->profile);
+    }
     if (self->gop_size > 0) cfg.gop_size = self->gop_size;
     if (self->override_deblock) cfg.enable_deblock = self->deblock ? 1 : 0;
     if (self->override_halfpel) cfg.enable_halfpel = self->halfpel ? 1 : 0;
@@ -187,11 +199,12 @@ static gboolean gst_cu264_enc_set_format(GstVideoEncoder *encoder, GstVideoCodec
     }
     self->input_state = gst_video_codec_state_ref(state);
 
+    const char *caps_profile = (cfg.profile == CU264_PROFILE_MAIN) ? "main" : "constrained-baseline";
     GstCaps *out_caps = gst_caps_new_simple(
         "video/x-h264",
         "stream-format", G_TYPE_STRING, "byte-stream",
         "alignment", G_TYPE_STRING, "au",
-        "profile", G_TYPE_STRING, "constrained-baseline",
+        "profile", G_TYPE_STRING, caps_profile,
         "width", G_TYPE_INT, w,
         "height", G_TYPE_INT, h,
         NULL
@@ -281,6 +294,9 @@ static void gst_cu264_enc_class_init(GstCu264EncClass *klass) {
     g_object_class_install_property(gobj_class, ENC_PROP_PRESET,
         g_param_spec_string("preset", "Preset", "Encoder speed/quality preset (ultrafast..slow)", "medium",
                             (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+    g_object_class_install_property(gobj_class, ENC_PROP_PROFILE,
+        g_param_spec_string("profile", "Profile", "H.264 profile (baseline, main)", "baseline",
+                            (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
     g_object_class_install_property(gobj_class, ENC_PROP_GOP_SIZE,
         g_param_spec_int("gop-size", "GOP Size", "IDR interval in frames (0 = fps)", 0, 250, 0,
                          (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
@@ -303,7 +319,7 @@ static void gst_cu264_enc_class_init(GstCu264EncClass *klass) {
         el_class,
         "cu264 CUDA H.264 Encoder",
         "Codec/Encoder/Video/Hardware",
-        "Standalone CUDA Compute H.264 Constrained Baseline encoder (zero NVENC)",
+        "Standalone CUDA Compute H.264 encoder (Baseline CAVLC & Main CABAC, zero NVENC)",
         "cu264 contributors"
     );
 
@@ -315,6 +331,7 @@ static void gst_cu264_enc_class_init(GstCu264EncClass *klass) {
 static void gst_cu264_enc_init(GstCu264Enc *self) {
     self->bitrate_kbps = 4500;
     self->preset = g_strdup("medium");
+    self->profile = g_strdup("baseline");
     self->gop_size = 0;
     self->device_id = -1;
     self->deblock = TRUE;

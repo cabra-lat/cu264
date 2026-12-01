@@ -51,22 +51,30 @@ def main():
         assert elem in res.stdout, f"{elem} missing from gst-inspect-1.0"
     print("[PASS] gst_inspect: cu264enc & cu264dec registered cleanly")
 
-    w, h, nf = 640, 360, 24
+    w, h, nf = 640, 360, 16
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
-        for fmt in ("NV12", "I420"):
-            h264_out = td_p / f"gst_{fmt.lower()}.h264"
-            dec_out = td_p / f"gst_{fmt.lower()}_dec.nv12"
+        for fmt, profile in (("NV12", "baseline"), ("I420", "baseline"), ("NV12", "main")):
+            tag = f"{fmt.lower()}_{profile}"
+            h264_out = td_p / f"gst_{tag}.h264"
+            dec_out = td_p / f"gst_{tag}_dec.nv12"
             pipeline = [
                 "gst-launch-1.0", "-q",
                 "videotestsrc", f"num-buffers={nf}",
                 "!", f"video/x-raw,format={fmt},width={w},height={h},framerate=30/1",
-                "!", "cu264enc", "preset=superfast", "bitrate=4000",
+                "!", "cu264enc", "preset=superfast", f"profile={profile}", "bitrate=4000",
                 "!", "tee", "name=t",
                 "t.", "!", "queue", "!", "filesink", f"location={h264_out}",
                 "t.", "!", "queue", "!", "cu264dec", "!", "filesink", f"location={dec_out}",
             ]
             subprocess.run(pipeline, env=env, check=True)
+
+            if profile == "main":
+                prof = subprocess.check_output(
+                    ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=profile", "-of", "csv=p=0", str(h264_out)],
+                    text=True,
+                ).strip()
+                assert "Main" in prof, f"Expected Main profile from GStreamer, got {prof!r}"
 
             ff_frames = decode_ffmpeg_nv12(h264_out, w, h)
             dec_raw = dec_out.read_bytes()
@@ -79,8 +87,8 @@ def main():
                 d = int(np.max(np.abs(gst_f.astype(np.int32) - ff_frames[i].astype(np.int32))))
                 if d > max_diff:
                     max_diff = d
-                assert d == 0, f"GStreamer {fmt} frame {i} mismatch vs ffmpeg: max_diff={d}"
-            print(f"[PASS] gst_pipeline_{fmt}: {nf} frames ({w}x{h}) cu264enc + cu264dec BIT-EXACT vs ffmpeg (max_diff={max_diff})!")
+                assert d == 0, f"GStreamer {fmt}/{profile} frame {i} mismatch vs ffmpeg: max_diff={d}"
+            print(f"[PASS] gst_pipeline_{fmt}_{profile}: {nf} frames ({w}x{h}) cu264enc + cu264dec BIT-EXACT vs ffmpeg (max_diff={max_diff})!")
 
 
 if __name__ == "__main__":

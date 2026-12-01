@@ -290,12 +290,20 @@ def verify_bitexact(name: str, h264_path: Path, w: int, h: int):
     print(f"[PASS] {name}: {len(ff)} frames ({w}x{h}) BIT-EXACT match vs ffmpeg (max_diff Y={max_dy}, U={max_du}, V={max_dv})!")
 
 
-def run_cu264_encoder_test(enable_deblock: int, preset: str = "medium") -> tuple[Path, list[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
-    w, h, n = 1280, 720, 120
+def verify_ffprobe_profile(name: str, h264_path: Path, expected_profile: str):
+    prof = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=profile", "-of", "csv=p=0", str(h264_path)],
+        text=True,
+    ).strip()
+    assert expected_profile in prof, f"{name}: expected ffprobe profile containing {expected_profile!r}, got {prof!r}"
+
+
+def run_cu264_encoder_test(enable_deblock: int, preset: str = "medium", profile: str = "baseline", n: int = 120) -> tuple[Path, list[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+    w, h = 1280, 720
     cfg = Cu264EncConfig()
     LIB.cu264_enc_config_default(ctypes.byref(cfg), w, h, 60, 4500)
     assert LIB.cu264_enc_config_preset(ctypes.byref(cfg), preset.encode()) == 0
-    assert LIB.cu264_enc_config_profile(ctypes.byref(cfg), b"baseline") == 0
+    assert LIB.cu264_enc_config_profile(ctypes.byref(cfg), profile.encode()) == 0
     cfg.enable_deblock = enable_deblock
     if preset == "medium":
         cfg.enable_halfpel = 1
@@ -337,7 +345,8 @@ def run_cu264_encoder_test(enable_deblock: int, preset: str = "medium") -> tuple
 
     LIB.cu264_enc_destroy(enc)
     deblock_str = "deblock" if enable_deblock else "nodeblock"
-    h264_path = TMPD / (f"cu264_v2_{preset}_{deblock_str}.h264")
+    entropy_str = "CABAC" if profile == "main" else "CAVLC"
+    h264_path = TMPD / (f"cu264_v2_{profile}_{preset}_{deblock_str}.h264")
     h264_path.write_bytes(bytes(out_bytes))
 
     dec_ff = decode_with_ffmpeg(h264_path, w, h)
@@ -346,15 +355,15 @@ def run_cu264_encoder_test(enable_deblock: int, preset: str = "medium") -> tuple
     avg_pack = float(np.mean(pack_ms))
     fps = 1000.0 / (avg_gpu + avg_pack)
     print(
-        f"[PASS] cu264_enc ({preset}/{deblock_str}, halfpel={cfg.enable_halfpel}, p_intra={p_intra_cnt} MBs): "
-        f"GPU={avg_gpu:.2f}ms + CAVLC={avg_pack:.2f}ms = {avg_gpu+avg_pack:.2f}ms/f ({fps:.1f} FPS), "
+        f"[PASS] cu264_enc ({profile}/{preset}/{deblock_str}, halfpel={cfg.enable_halfpel}, p_intra={p_intra_cnt} MBs): "
+        f"GPU={avg_gpu:.2f}ms + {entropy_str}={avg_pack:.2f}ms = {avg_gpu+avg_pack:.2f}ms/f ({fps:.1f} FPS), "
         f"Y-PSNR min={min(psnrs):.2f} dB avg={np.mean(psnrs):.2f} dB, last={psnrs[-1]:.2f} dB"
     )
     return h264_path, dec_ff
 
 
-def make_x264_stream(out_path: Path, w: int, h: int, refs: int, deblock: bool):
-    # Generate 24 complex test frames (textured noise + moving boxes + flash) encoded by libx264 baseline!
+def make_x264_stream(out_path: Path, w: int, h: int, refs: int, deblock: bool, profile: str = "baseline"):
+    # Generate 24 complex test frames (textured noise + moving boxes + flash) encoded by libx264!
     raw_path = out_path.with_suffix(".yuv")
     yy, xx = np.mgrid[0:h, 0:w]
     rng = np.random.default_rng(42)
@@ -368,11 +377,12 @@ def make_x264_stream(out_path: Path, w: int, h: int, refs: int, deblock: bool):
             frame_v = ((yy[::2, ::2] * 2 + i * 3) & 0xFF).astype(np.uint8)
             f.write(frame_y.tobytes() + frame_u.tobytes() + frame_v.tobytes())
 
-    x264_params = f"bframes=0:cabac=0:ref={refs}:deblock={1 if deblock else 0}:weightp=0"
+    cabac = 1 if profile == "main" else 0
+    x264_params = f"bframes=0:cabac={cabac}:ref={refs}:deblock={1 if deblock else 0}:weightp=0"
     subprocess.run([
         "ffmpeg", "-hide_banner", "-v", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-r", "30", "-i", str(raw_path),
-        "-c:v", "libx264", "-profile:v", "baseline", "-preset", "medium", "-crf", "23",
+        "-c:v", "libx264", "-profile:v", profile, "-partitions", "all", "-preset", "medium", "-crf", "23",
         "-g", "12", "-x264-params", x264_params,
         "-f", "h264", str(out_path),
     ], check=True)
@@ -395,7 +405,15 @@ def main():
     verify_bitexact("cu264_self_ultrafast", p_ultra, 1280, 720)
     verify_bitexact("cu264_self_superfast", p_super, 1280, 720)
 
-    # Milestone 3 Gate B: cu264 Decoder vs ffmpeg on external libx264 Baseline bitstreams!
+    # Main Profile (CABAC) Self Roundtrip & External libx264 Gate
+    p_main_med, _ = run_cu264_encoder_test(enable_deblock=1, preset="medium", profile="main", n=60)
+    p_main_sup, _ = run_cu264_encoder_test(enable_deblock=1, preset="superfast", profile="main", n=60)
+    verify_ffprobe_profile("cu264_self_main_medium", p_main_med, "Main")
+    verify_ffprobe_profile("cu264_self_main_superfast", p_main_sup, "Main")
+    verify_bitexact("cu264_self_main_medium", p_main_med, 1280, 720)
+    verify_bitexact("cu264_self_main_superfast", p_main_sup, 1280, 720)
+
+    # Milestone 3 Gate B: cu264 Decoder vs ffmpeg on external libx264 Baseline & Main bitstreams!
     x264_1 = TMPD / ("test_x264_720_deb_ref3.h264")
     make_x264_stream(x264_1, 1280, 720, refs=3, deblock=True)
     verify_bitexact("libx264_baseline_720p_refs3_deblock", x264_1, 1280, 720)
@@ -409,6 +427,15 @@ def main():
     x264_3 = TMPD / ("test_x264_360_deb_ref3.h264")
     make_x264_stream(x264_3, 640, 360, refs=3, deblock=True)
     verify_bitexact("libx264_baseline_640x360_crop_refs3_deblock", x264_3, 640, 360)
+
+    # Main Profile (CABAC) external libx264 720p refs=3 + cropped 640x360 no-deblock
+    x264_m1 = TMPD / ("test_x264_main_720_deb_ref3.h264")
+    make_x264_stream(x264_m1, 1280, 720, refs=3, deblock=True, profile="main")
+    verify_bitexact("libx264_main_720p_refs3_deblock", x264_m1, 1280, 720)
+
+    x264_m2 = TMPD / ("test_x264_main_360_nodeb_ref1.h264")
+    make_x264_stream(x264_m2, 640, 360, refs=1, deblock=False, profile="main")
+    verify_bitexact("libx264_main_640x360_crop_nodeblock", x264_m2, 640, 360)
 
     # Tier 1 API & Pipe Tests: YUV420p byte-identical vs NV12 + Y4M/stdin/stdout streaming roundtrip
     assert LIB.cu264_device_count() >= 1

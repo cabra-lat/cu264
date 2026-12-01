@@ -18,12 +18,14 @@
 #include "cu264.h"
 #include "cu264_cuda.h"
 #include "cu264_tables.h"
+#include "cu264_cabac.h"
 
 /* ── Fast RBSP BitReader ── */
 typedef struct {
     const uint8_t *data;
     int bit_pos;
     int rbsp_bits;
+    int rbsp_len;
 } Cu264BitReader;
 
 static int compute_rbsp_bits(const uint8_t *rbsp, int rbsp_len) {
@@ -39,6 +41,7 @@ static inline void br_init(Cu264BitReader *br, const uint8_t *rbsp, int rbsp_len
     br->data = rbsp;
     br->bit_pos = 0;
     br->rbsp_bits = compute_rbsp_bits(rbsp, rbsp_len);
+    br->rbsp_len = rbsp_len;
 }
 
 static inline int br_more_rbsp_data(const Cu264BitReader *br) {
@@ -266,6 +269,7 @@ typedef struct {
     int bottom_field_poc_present;
     int num_slice_groups_minus1;
     int num_ref_idx_l0_default_active_minus1;
+    int weighted_pred_flag;
     int pic_init_qp_minus26;
     int chroma_qp_index_offset;
     int deblocking_control_present;
@@ -332,6 +336,9 @@ typedef struct {
     uint8_t *nz_y, *nz_u, *nz_v;
     uint16_t *mb_slice_id;
     uint16_t cur_slice_id;
+    uint8_t *mb_skip;
+    uint16_t *mb_cbp;
+    uint8_t (*mb_mvd)[2];
 
     uint8_t *h_out_y, *h_out_u, *h_out_v, *h_out_nv12;
     uint8_t *rbsp_tmp;
@@ -536,8 +543,10 @@ static void free_picture_buffers(Cu264DecCtx *d) {
     d->h_meta = NULL; d->h_nz_blocks = NULL; d->h_pcm_buf = NULL;
     d->h_out_y = d->h_out_u = d->h_out_v = d->h_out_nv12 = NULL;
     free(d->nz_y); free(d->nz_u); free(d->nz_v); free(d->mb_slice_id);
+    free(d->mb_skip); free(d->mb_cbp); free(d->mb_mvd);
     d->nz_y = d->nz_u = d->nz_v = NULL;
     d->mb_slice_id = NULL;
+    d->mb_skip = NULL; d->mb_cbp = NULL; d->mb_mvd = NULL;
     d->initialized = 0;
 }
 
@@ -600,7 +609,11 @@ static int ensure_picture_buffers(Cu264DecCtx *d, const DecSps *sps) {
     d->nz_u = (uint8_t *)calloc((size_t)d->num_mbs * 4u, 1);
     d->nz_v = (uint8_t *)calloc((size_t)d->num_mbs * 4u, 1);
     d->mb_slice_id = (uint16_t *)calloc((size_t)d->num_mbs, sizeof(uint16_t));
-    if (!d->nz_y || !d->nz_u || !d->nz_v || !d->mb_slice_id) return -1;
+    d->mb_skip = (uint8_t *)calloc((size_t)d->num_mbs, 1);
+    d->mb_cbp = (uint16_t *)calloc((size_t)d->num_mbs, sizeof(uint16_t));
+    d->mb_mvd = (uint8_t (*)[2])calloc((size_t)d->num_mbs * 16u, 2u);
+    if (!d->nz_y || !d->nz_u || !d->nz_v || !d->mb_slice_id ||
+        !d->mb_skip || !d->mb_cbp || !d->mb_mvd) return -1;
 
     d->cur_slot = 0;
     d->initialized = 1;
@@ -678,13 +691,12 @@ static int parse_pps(Cu264DecCtx *d, Cu264BitReader *br) {
     memset(p, 0, sizeof(*p));
     p->sps_id = (int)sps_id;
     p->entropy_coding_mode = (int)br_get_bits(br, 1);
-    if (p->entropy_coding_mode != 0) return -1; // CABAC not supported in Baseline decoder
     p->bottom_field_poc_present = (int)br_get_bits(br, 1);
     p->num_slice_groups_minus1 = (int)br_get_ue(br);
     if (p->num_slice_groups_minus1 != 0) return -1;
     p->num_ref_idx_l0_default_active_minus1 = (int)br_get_ue(br);
     (void)br_get_ue(br); // l1 default
-    (void)br_get_bits(br, 1); // weighted_pred_flag
+    p->weighted_pred_flag = (int)br_get_bits(br, 1);
     (void)br_get_bits(br, 2); // weighted_bipred_idc
     p->pic_init_qp_minus26 = br_get_se(br);
     (void)br_get_se(br); // pic_init_qs_minus26
@@ -692,6 +704,12 @@ static int parse_pps(Cu264DecCtx *d, Cu264BitReader *br) {
     p->deblocking_control_present = (int)br_get_bits(br, 1);
     p->constrained_intra_pred = (int)br_get_bits(br, 1);
     p->redundant_pic_cnt_present = (int)br_get_bits(br, 1);
+    if (br_more_rbsp_data(br)) {
+        int transform_8x8_mode = (int)br_get_bits(br, 1);
+        if (transform_8x8_mode != 0) return -1; /* 8x8 transform not yet supported */
+        if (br_get_bits(br, 1)) return -1;     /* pic scaling matrices not yet supported */
+        (void)br_get_se(br);                   /* second_chroma_qp_index_offset */
+    }
     p->valid = 1;
     return 0;
 }
@@ -934,6 +952,727 @@ static void zero_mb_nz(Cu264DecCtx *d, int mb_x, int mb_y, uint8_t val) {
     }
 }
 
+static void zero_mb_mvd(Cu264DecCtx *d, int mb_x, int mb_y) {
+    int stride4 = d->mb_w * 4;
+    for (int py = 0; py < 4; py++) {
+        memset(&d->mb_mvd[(mb_y * 4 + py) * stride4 + mb_x * 4][0], 0, 4u * 2u);
+    }
+}
+
+static int cabac_dec_cbf_ctx_grid(
+    const Cu264DecCtx *d, const uint8_t *nz, int stride,
+    int gx, int gy, int mb_x, int mb_y, int sub_shift, int cur_is_intra
+) {
+    int mb_idx = mb_y * d->mb_w + mb_x;
+    int mb_a_x = (gx - 1) >> sub_shift;
+    int mb_b_y = (gy - 1) >> sub_shift;
+    int av_a = (gx > 0) && (mb_a_x == mb_x || same_slice(d, mb_idx, mb_y * d->mb_w + mb_a_x));
+    int av_b = (gy > 0) && (mb_b_y == mb_y || same_slice(d, mb_idx, mb_b_y * d->mb_w + mb_x));
+    int nz_a = av_a ? (int)nz[gy * stride + gx - 1] : 0;
+    int nz_b = av_b ? (int)nz[(gy - 1) * stride + gx] : 0;
+    int ta = av_a ? (nz_a > 0) : (cur_is_intra ? 1 : 0);
+    int tb = av_b ? (nz_b > 0) : (cur_is_intra ? 1 : 0);
+    return ta + 2 * tb;
+}
+
+static int cabac_dec_residual_block(
+    Cu264CabacDec *cab, uint8_t state[276],
+    int16_t *out_blk, int start, int max_coeff,
+    int cat, int cbf_ctx, uint8_t *out_nz
+) {
+    memset(out_blk, 0, 16u * sizeof(int16_t));
+    if (!cabac_dec_bin(cab, &state[g_cabac_cbf_base[cat] + cbf_ctx])) {
+        if (out_nz) *out_nz = 0;
+        return 0;
+    }
+    int sig_idx[16];
+    int coeff_cnt = 0;
+    int sig_base = g_cabac_sig_base[cat];
+    int last_base = g_cabac_last_base[cat];
+    int i = 0;
+    for (; i < max_coeff - 1; i++) {
+        if (cabac_dec_bin(cab, &state[sig_base + i])) {
+            sig_idx[coeff_cnt++] = i;
+            if (cabac_dec_bin(cab, &state[last_base + i])) break;
+        }
+    }
+    if (i == max_coeff - 1) sig_idx[coeff_cnt++] = i;
+    if (coeff_cnt <= 0 || coeff_cnt > max_coeff) return -1;
+
+    int abs_base = g_cabac_abs_base[cat];
+    int node_ctx = 0;
+    int is_cdc = (cat == CU264_CABAC_CAT_CHROMA_DC) ? 1 : 0;
+    for (int c = coeff_cnt - 1; c >= 0; c--) {
+        int pos = start + sig_idx[c];
+        int av;
+        if (!cabac_dec_bin(cab, &state[abs_base + g_cabac_abs_eq1_ctx[node_ctx]])) {
+            av = 1;
+            node_ctx = g_cabac_abs_next[0][node_ctx];
+        } else {
+            int gt1_ctx = abs_base + g_cabac_abs_gt1_ctx[is_cdc][node_ctx];
+            av = 2;
+            while (av < 15 && cabac_dec_bin(cab, &state[gt1_ctx])) av++;
+            node_ctx = g_cabac_abs_next[1][node_ctx];
+            if (av >= 15) {
+                int k = 0;
+                while (k < 23 && cabac_dec_bypass(cab)) k++;
+                if (k >= 23) return -1;
+                int suf = 1;
+                while (k-- > 0) suf = (suf << 1) | cabac_dec_bypass(cab);
+                av = suf + 14;
+            }
+        }
+        int sign = cabac_dec_bypass(cab);
+        out_blk[pos] = (int16_t)(sign ? -av : av);
+    }
+    if (out_nz) *out_nz = (uint8_t)coeff_cnt;
+    return 1;
+}
+
+static int cabac_dec_chroma_residual(
+    Cu264DecCtx *d, Cu264CabacDec *cab, uint8_t state[276],
+    int mx, int my, int cbp_chroma, int cur_is_intra,
+    int16_t *nz_dst, uint32_t *inout_mask, int slots, uint16_t *inout_cbp
+) {
+    int mb_idx = my * d->mb_w + mx;
+    int sc_stride = d->mb_w * 2;
+    uint16_t def_cbp = cur_is_intra ? 0x1CFu : 0x00Fu;
+    uint16_t left_cbp = (mx > 0 && same_slice(d, mb_idx, mb_idx - 1)) ? d->mb_cbp[mb_idx - 1] : def_cbp;
+    uint16_t top_cbp = (my > 0 && same_slice(d, mb_idx, mb_idx - d->mb_w)) ? d->mb_cbp[mb_idx - d->mb_w] : def_cbp;
+
+    if (cbp_chroma >= 1) {
+        for (int ci = 0; ci < 2; ci++) {
+            int cbf_ctx = (((int)left_cbp >> (6 + ci)) & 1) + 2 * (((int)top_cbp >> (6 + ci)) & 1);
+            int16_t blk[16];
+            uint8_t dummy_nz = 0;
+            int has_nz = cabac_dec_residual_block(
+                cab, state, blk, 0, 4, CU264_CABAC_CAT_CHROMA_DC, cbf_ctx, &dummy_nz
+            );
+            if (has_nz < 0) return -1;
+            if (has_nz) {
+                *inout_cbp |= (uint16_t)(1u << (6 + ci));
+                *inout_mask |= (1u << (25 + ci));
+                memcpy(&nz_dst[slots * 16], blk, 32);
+                slots++;
+            }
+        }
+    }
+
+    if (cbp_chroma == 2) {
+        uint8_t *nz_planes[2] = { d->nz_u, d->nz_v };
+        for (int pl = 0; pl < 2; pl++) {
+            uint8_t *nz = nz_planes[pl];
+            int mask_base = 16 + pl * 4;
+            for (int b = 0; b < 4; b++) {
+                int gx = mx * 2 + (b & 1), gy = my * 2 + (b >> 1);
+                int cbf_ctx = cabac_dec_cbf_ctx_grid(d, nz, sc_stride, gx, gy, mx, my, 1, cur_is_intra);
+                int16_t blk[16];
+                uint8_t nz_cnt = 0;
+                int has_nz = cabac_dec_residual_block(
+                    cab, state, blk, 1, 15, CU264_CABAC_CAT_CHROMA_AC, cbf_ctx, &nz_cnt
+                );
+                if (has_nz < 0) return -1;
+                nz[gy * sc_stride + gx] = nz_cnt;
+                if (has_nz) {
+                    *inout_mask |= (1u << (mask_base + b));
+                    memcpy(&nz_dst[slots * 16], blk, 32);
+                    slots++;
+                }
+            }
+        }
+    } else {
+        for (int b = 0; b < 4; b++) {
+            int gx = mx * 2 + (b & 1), gy = my * 2 + (b >> 1);
+            d->nz_u[gy * sc_stride + gx] = 0;
+            d->nz_v[gy * sc_stride + gx] = 0;
+        }
+    }
+    return slots;
+}
+
+static int cabac_dec_4x4_residual(
+    Cu264DecCtx *d, Cu264CabacDec *cab, uint8_t state[276],
+    int mx, int my, int cbp_luma, int cbp_chroma, int cur_is_intra,
+    int16_t *nz_dst, uint32_t *out_mask, uint16_t *out_lnz, uint16_t *inout_cbp
+) {
+    int sy_stride = d->mb_w * 4;
+    uint32_t mask = 0;
+    uint16_t lnz = 0;
+    int slots = 0;
+
+    for (int b = 0; b < 16; b++) {
+        int q = b >> 2;
+        int bx4 = ((b & 1) | ((b & 4) >> 1));
+        int by4 = (((b & 2) >> 1) | ((b & 8) >> 2));
+        int gx = mx * 4 + bx4, gy = my * 4 + by4;
+        if ((cbp_luma >> q) & 1) {
+            int cbf_ctx = cabac_dec_cbf_ctx_grid(d, d->nz_y, sy_stride, gx, gy, mx, my, 2, cur_is_intra);
+            int16_t blk[16];
+            uint8_t nz_cnt = 0;
+            int has_nz = cabac_dec_residual_block(
+                cab, state, blk, 0, 16, CU264_CABAC_CAT_LUMA_4X4, cbf_ctx, &nz_cnt
+            );
+            if (has_nz < 0) return -1;
+            d->nz_y[gy * sy_stride + gx] = nz_cnt;
+            if (has_nz) {
+                mask |= (1u << b);
+                lnz |= (uint16_t)(1u << b);
+                memcpy(&nz_dst[slots * 16], blk, 32);
+                slots++;
+            }
+        } else {
+            d->nz_y[gy * sy_stride + gx] = 0;
+        }
+    }
+
+    slots = cabac_dec_chroma_residual(
+        d, cab, state, mx, my, cbp_chroma, cur_is_intra, nz_dst, &mask, slots, inout_cbp
+    );
+    if (slots < 0) return -1;
+    *out_mask = mask;
+    *out_lnz = lnz;
+    return slots;
+}
+
+static int cabac_dec_i16_residual(
+    Cu264DecCtx *d, Cu264CabacDec *cab, uint8_t state[276],
+    int mx, int my, int cbp_luma, int cbp_chroma,
+    int16_t *nz_dst, uint32_t *out_mask, uint16_t *out_lnz, uint16_t *inout_cbp
+) {
+    int mb_idx = my * d->mb_w + mx;
+    int sy_stride = d->mb_w * 4;
+    uint32_t mask = 0;
+    uint16_t lnz = 0;
+    int slots = 0;
+
+    int av_a = (mx > 0 && same_slice(d, mb_idx, mb_idx - 1));
+    int av_b = (my > 0 && same_slice(d, mb_idx, mb_idx - d->mb_w));
+    int dc_a = av_a ? ((d->mb_cbp[mb_idx - 1] >> 8) & 1) : 1;
+    int dc_b = av_b ? ((d->mb_cbp[mb_idx - d->mb_w] >> 8) & 1) : 1;
+
+    int16_t dc_y[16];
+    uint8_t dummy_dc = 0;
+    int has_dc = cabac_dec_residual_block(
+        cab, state, dc_y, 0, 16, CU264_CABAC_CAT_I16_DC, dc_a + 2 * dc_b, &dummy_dc
+    );
+    if (has_dc < 0) return -1;
+    if (has_dc) {
+        *inout_cbp |= 0x100u;
+        mask |= (1u << 24);
+        memcpy(&nz_dst[slots * 16], dc_y, 32);
+        slots++;
+    }
+
+    if (cbp_luma) {
+        for (int b = 0; b < 16; b++) {
+            int bx4 = ((b & 1) | ((b & 4) >> 1));
+            int by4 = (((b & 2) >> 1) | ((b & 8) >> 2));
+            int gx = mx * 4 + bx4, gy = my * 4 + by4;
+            int cbf_ctx = cabac_dec_cbf_ctx_grid(d, d->nz_y, sy_stride, gx, gy, mx, my, 2, 1);
+            int16_t ac_blk[16];
+            uint8_t nz_cnt = 0;
+            int has_nz = cabac_dec_residual_block(
+                cab, state, ac_blk, 1, 15, CU264_CABAC_CAT_I16_AC, cbf_ctx, &nz_cnt
+            );
+            if (has_nz < 0) return -1;
+            d->nz_y[gy * sy_stride + gx] = nz_cnt;
+            if (has_nz) {
+                mask |= (1u << b);
+                lnz |= (uint16_t)(1u << b);
+                memcpy(&nz_dst[slots * 16], ac_blk, 32);
+                slots++;
+            }
+        }
+    } else {
+        for (int b = 0; b < 16; b++) {
+            int bx4 = ((b & 1) | ((b & 4) >> 1));
+            int by4 = (((b & 2) >> 1) | ((b & 8) >> 2));
+            d->nz_y[(my * 4 + by4) * sy_stride + (mx * 4 + bx4)] = 0;
+        }
+    }
+
+    slots = cabac_dec_chroma_residual(
+        d, cab, state, mx, my, cbp_chroma, 1, nz_dst, &mask, slots, inout_cbp
+    );
+    if (slots < 0) return -1;
+    *out_mask = mask;
+    *out_lnz = lnz;
+    return slots;
+}
+
+static int cabac_dec_intra_mb_type(Cu264CabacDec *cab, uint8_t state[276], const Cu264DecCtx *d, int mx, int my, int is_i_slice) {
+    int mb_idx = my * d->mb_w + mx;
+    uint8_t *st = &state[is_i_slice ? 3 : 17];
+    if (is_i_slice) {
+        int ctx = 0;
+        if (mx > 0 && same_slice(d, mb_idx, mb_idx - 1)) {
+            uint8_t k = d->h_meta[mb_idx - 1].mb_kind;
+            if (k == 1 || k == 3) ctx++;
+        }
+        if (my > 0 && same_slice(d, mb_idx, mb_idx - d->mb_w)) {
+            uint8_t k = d->h_meta[mb_idx - d->mb_w].mb_kind;
+            if (k == 1 || k == 3) ctx++;
+        }
+        if (!cabac_dec_bin(cab, &st[ctx])) return 0; /* I_4x4 */
+        st += 2;
+    } else {
+        if (!cabac_dec_bin(cab, st)) return 0; /* I_4x4 */
+    }
+    if (cabac_dec_terminate(cab)) return 25; /* I_PCM */
+    int mb_type = 1;
+    mb_type += 12 * cabac_dec_bin(cab, &st[1]);
+    if (cabac_dec_bin(cab, &st[2])) {
+        mb_type += 4 + 4 * cabac_dec_bin(cab, &st[2 + is_i_slice]);
+    }
+    mb_type += 2 * cabac_dec_bin(cab, &st[3 + is_i_slice]);
+    mb_type += 1 * cabac_dec_bin(cab, &st[3 + 2 * is_i_slice]);
+    return mb_type;
+}
+
+static int cabac_dec_chroma_mode(Cu264CabacDec *cab, uint8_t state[276], const Cu264DecCtx *d, int mx, int my) {
+    int mb_idx = my * d->mb_w + mx;
+    int ctx = 0;
+    if (mx > 0 && same_slice(d, mb_idx, mb_idx - 1) &&
+        d->h_meta[mb_idx - 1].mb_kind != 0 && d->h_meta[mb_idx - 1].chroma_mode != 0) ctx++;
+    if (my > 0 && same_slice(d, mb_idx, mb_idx - d->mb_w) &&
+        d->h_meta[mb_idx - d->mb_w].mb_kind != 0 && d->h_meta[mb_idx - d->mb_w].chroma_mode != 0) ctx++;
+
+    if (!cabac_dec_bin(cab, &state[64 + ctx])) return 0;
+    if (!cabac_dec_bin(cab, &state[67])) return 1;
+    if (!cabac_dec_bin(cab, &state[67])) return 2;
+    return 3;
+}
+
+static int cabac_dec_cbp(Cu264CabacDec *cab, uint8_t state[276], const Cu264DecCtx *d, int mx, int my, int cur_is_intra) {
+    int mb_idx = my * d->mb_w + mx;
+    uint16_t def_cbp = cur_is_intra ? 0x1CFu : 0x00Fu;
+    uint16_t left_cbp = (mx > 0 && same_slice(d, mb_idx, mb_idx - 1)) ? d->mb_cbp[mb_idx - 1] : def_cbp;
+    uint16_t top_cbp = (my > 0 && same_slice(d, mb_idx, mb_idx - d->mb_w)) ? d->mb_cbp[mb_idx - d->mb_w] : def_cbp;
+
+    int cbp = 0;
+    int ctx = (!(left_cbp & 0x02u)) + 2 * (!(top_cbp & 0x04u));
+    cbp += cabac_dec_bin(cab, &state[73 + ctx]);
+    ctx = (!(cbp & 0x01)) + 2 * (!(top_cbp & 0x08u));
+    cbp += cabac_dec_bin(cab, &state[73 + ctx]) << 1;
+    ctx = (!(left_cbp & 0x08u)) + 2 * (!(cbp & 0x01));
+    cbp += cabac_dec_bin(cab, &state[73 + ctx]) << 2;
+    ctx = (!(cbp & 0x04)) + 2 * (!(cbp & 0x02));
+    cbp += cabac_dec_bin(cab, &state[73 + ctx]) << 3;
+
+    int la = (left_cbp >> 4) & 3;
+    int tb = (top_cbp >> 4) & 3;
+    ctx = (la > 0) + 2 * (tb > 0);
+    if (cabac_dec_bin(cab, &state[77 + ctx])) {
+        ctx = 4 + (la == 2) + 2 * (tb == 2);
+        cbp |= (1 + cabac_dec_bin(cab, &state[77 + ctx])) << 4;
+    }
+    return cbp;
+}
+
+static int cabac_dec_qp_delta(Cu264CabacDec *cab, uint8_t state[276], int *cur_qp, int *prev_dqp) {
+    if (!cabac_dec_bin(cab, &state[60 + (*prev_dqp != 0)])) {
+        *prev_dqp = 0;
+        return 0;
+    }
+    int val = 1, ctx = 2;
+    while (cabac_dec_bin(cab, &state[60 + ctx])) {
+        ctx = 3;
+        val++;
+        if (val > 102) return -1;
+    }
+    int dqp = (val & 1) ? ((val + 1) >> 1) : -((val + 1) >> 1);
+    *prev_dqp = dqp;
+    *cur_qp = (*cur_qp + dqp + 52) % 52;
+    return 0;
+}
+
+static int cabac_dec_ref_idx(
+    const Cu264DecCtx *d, Cu264CabacDec *cab, uint8_t state[276],
+    int mx, int my, int bx4, int by4, int num_ref_l0_active
+) {
+    if (num_ref_l0_active <= 1) return 0;
+    int cur = my * d->mb_w + mx;
+    int av_a = 0, av_b = 0;
+    int8_t rf_a = -1, rf_b = -1;
+    int16_t dummy_x = 0, dummy_y = 0;
+    get_mv_neighbor(d, cur, mx, my, bx4 - 1, by4, &av_a, &rf_a, &dummy_x, &dummy_y);
+    get_mv_neighbor(d, cur, mx, my, bx4, by4 - 1, &av_b, &rf_b, &dummy_x, &dummy_y);
+    int ctx = ((av_a && rf_a > 0) ? 1 : 0) + ((av_b && rf_b > 0) ? 2 : 0);
+    int r = 0;
+    while (cabac_dec_bin(cab, &state[54 + ctx])) {
+        r++;
+        ctx = (ctx >> 2) + 4;
+        if (r >= num_ref_l0_active) return -1;
+    }
+    return r;
+}
+
+static int cabac_dec_mvd_comp(Cu264CabacDec *cab, uint8_t state[276], int ctxbase, int amvd, uint8_t *out_abs) {
+    int ctx0 = (amvd >= 3) + (amvd > 32);
+    if (!cabac_dec_bin(cab, &state[ctxbase + ctx0])) {
+        *out_abs = 0;
+        return 0;
+    }
+    int mvd = 1, bctx = ctxbase + 3;
+    while (mvd < 9 && cabac_dec_bin(cab, &state[bctx])) {
+        if (mvd < 4) bctx++;
+        mvd++;
+    }
+    if (mvd >= 9) {
+        int k = 3;
+        while (cabac_dec_bypass(cab)) {
+            mvd += 1 << k;
+            k++;
+            if (k > 24) return 0x7FFFFFFF;
+        }
+        while (k-- > 0) mvd += cabac_dec_bypass(cab) << k;
+        *out_abs = (uint8_t)(mvd < 70 ? mvd : 70);
+    } else {
+        *out_abs = (uint8_t)mvd;
+    }
+    return cabac_dec_bypass(cab) ? -mvd : mvd;
+}
+
+static int cabac_dec_mvd_part(
+    Cu264DecCtx *d, Cu264CabacDec *cab, uint8_t state[276],
+    int mx, int my, int bx4, int by4, int bw4, int bh4, int *out_dx, int *out_dy
+) {
+    int cur = my * d->mb_w + mx;
+    int stride4 = d->mb_w * 4;
+    int gx = mx * 4 + bx4, gy = my * 4 + by4;
+    int av_a = (bx4 > 0) || (mx > 0 && same_slice(d, cur, cur - 1));
+    int av_b = (by4 > 0) || (my > 0 && same_slice(d, cur, cur - d->mb_w));
+    int amvd_x = (av_a ? (int)d->mb_mvd[gy * stride4 + gx - 1][0] : 0) +
+                 (av_b ? (int)d->mb_mvd[(gy - 1) * stride4 + gx][0] : 0);
+    int amvd_y = (av_a ? (int)d->mb_mvd[gy * stride4 + gx - 1][1] : 0) +
+                 (av_b ? (int)d->mb_mvd[(gy - 1) * stride4 + gx][1] : 0);
+    uint8_t cx = 0, cy = 0;
+    int dx = cabac_dec_mvd_comp(cab, state, 40, amvd_x, &cx);
+    int dy = cabac_dec_mvd_comp(cab, state, 47, amvd_y, &cy);
+    if (dx == 0x7FFFFFFF || dy == 0x7FFFFFFF) return -1;
+    for (int py = 0; py < bh4; py++) {
+        for (int px = 0; px < bw4; px++) {
+            int idx = (gy + py) * stride4 + (gx + px);
+            d->mb_mvd[idx][0] = cx;
+            d->mb_mvd[idx][1] = cy;
+        }
+    }
+    *out_dx = dx;
+    *out_dy = dy;
+    return 0;
+}
+
+static int parse_slice_mbs_cabac(
+    Cu264DecCtx *d, Cu264BitReader *br, const DecPps *pps,
+    int slice_type, int cabac_init_idc, int first_mb, int num_ref_l0_active,
+    int cur_qp, uint32_t *out_nz_slots, int *out_pcm_mbs, int *out_intra_cnt
+) {
+    while (br->bit_pos & 7) {
+        if (br_get_bits(br, 1) != 1) return -1; /* cabac_alignment_one_bit */
+    }
+    Cu264CabacDec cab;
+    if (cabac_dec_init(&cab, br->data, br->rbsp_len, br->bit_pos) < 0) return -1;
+
+    uint8_t state[276];
+    cu264_cabac_init_states(state, (slice_type == 2), cabac_init_idc, cur_qp);
+
+    int mb_idx = first_mb;
+    uint32_t total_nz_slots = *out_nz_slots;
+    int total_pcm_mbs = *out_pcm_mbs;
+    int intra_mb_cnt = *out_intra_cnt;
+    int max_nz_cap = d->num_mbs * 27;
+    int prev_dqp = 0;
+
+    while (mb_idx < d->num_mbs) {
+        int mx = mb_idx % d->mb_w, my = mb_idx / d->mb_w;
+        d->mb_slice_id[mb_idx] = d->cur_slice_id;
+        Cu264DecMbMeta *m = &d->h_meta[mb_idx];
+        memset(m, 0, sizeof(*m));
+        m->constrained_intra = (uint8_t)pps->constrained_intra_pred;
+
+        if (slice_type == 0) {
+            int skip_ctx = ((mx > 0 && same_slice(d, mb_idx, mb_idx - 1) && !d->mb_skip[mb_idx - 1]) ? 1 : 0) +
+                           ((my > 0 && same_slice(d, mb_idx, mb_idx - d->mb_w) && !d->mb_skip[mb_idx - d->mb_w]) ? 1 : 0);
+            if (cabac_dec_bin(&cab, &state[11 + skip_ctx])) {
+                m->mb_kind = 0;
+                m->qp = (uint8_t)cur_qp;
+                int16_t pmvx, pmvy, skx, sky;
+                predict_mv_dec(d, mx, my, 0, 0, 16, 16, 0, &pmvx, &pmvy, &skx, &sky);
+                for (int b = 0; b < 16; b++) {
+                    m->mvx[b] = skx; m->mvy[b] = sky; m->ref_idx[b] = 0;
+                }
+                zero_mb_nz(d, mx, my, 0);
+                zero_mb_mvd(d, mx, my);
+                d->mb_skip[mb_idx] = 1;
+                d->mb_cbp[mb_idx] = 0;
+                prev_dqp = 0;
+                int eos = cabac_dec_terminate(&cab);
+                if (cab.err) return -1;
+                mb_idx++;
+                if (eos) break;
+                continue;
+            }
+        }
+        d->mb_skip[mb_idx] = 0;
+
+        int is_intra_mb = 0;
+        uint32_t raw_mb_type = 0;
+        if (slice_type == 2) {
+            is_intra_mb = 1;
+            raw_mb_type = (uint32_t)cabac_dec_intra_mb_type(&cab, state, d, mx, my, 1);
+        } else if (!cabac_dec_bin(&cab, &state[14])) {
+            if (!cabac_dec_bin(&cab, &state[15])) {
+                raw_mb_type = 3u * (uint32_t)cabac_dec_bin(&cab, &state[16]);
+            } else {
+                raw_mb_type = 2u - (uint32_t)cabac_dec_bin(&cab, &state[17]);
+            }
+        } else {
+            is_intra_mb = 1;
+            raw_mb_type = (uint32_t)cabac_dec_intra_mb_type(&cab, state, d, mx, my, 0);
+        }
+
+        if (is_intra_mb) {
+            intra_mb_cnt++;
+            zero_mb_mvd(d, mx, my);
+            if (raw_mb_type == 25) {
+                int byte_pos = (cab.bit_pos + 7) >> 3;
+                if (byte_pos + 384 > cab.rbsp_len || total_pcm_mbs >= d->pcm_cap_mbs) return -1;
+                memcpy(&d->h_pcm_buf[(size_t)total_pcm_mbs * 384u], cab.rbsp + byte_pos, 384u);
+                m->mb_kind = 3;
+                m->qp = 0;
+                m->coeff_offset = (uint32_t)total_pcm_mbs;
+                total_pcm_mbs++;
+                zero_mb_nz(d, mx, my, 16);
+                d->mb_cbp[mb_idx] = 0x1EFu;
+                prev_dqp = 0;
+                if (cabac_dec_init(&cab, cab.rbsp, cab.rbsp_len, (byte_pos + 384) * 8) < 0) return -1;
+                int eos = cabac_dec_terminate(&cab);
+                if (cab.err) return -1;
+                mb_idx++;
+                if (eos) break;
+                continue;
+            } else if (raw_mb_type == 0) {
+                m->mb_kind = 2;
+                for (int b = 0; b < 16; b++) {
+                    int bx4 = ((b & 1) | ((b & 4) >> 1));
+                    int by4 = (((b & 2) >> 1) | ((b & 8) >> 2));
+                    int mpm = get_i4_mpm(d, mx, my, bx4, by4, pps->constrained_intra_pred);
+                    if (cabac_dec_bin(&cab, &state[68])) {
+                        m->intra4x4_modes[b] = (uint8_t)mpm;
+                    } else {
+                        int rem = cabac_dec_bin(&cab, &state[69]);
+                        rem += 2 * cabac_dec_bin(&cab, &state[69]);
+                        rem += 4 * cabac_dec_bin(&cab, &state[69]);
+                        m->intra4x4_modes[b] = (uint8_t)(rem < mpm ? rem : (rem + 1));
+                    }
+                }
+                m->chroma_mode = (uint8_t)cabac_dec_chroma_mode(&cab, state, d, mx, my);
+                int cbp = cabac_dec_cbp(&cab, state, d, mx, my, 1);
+                int cbp_luma = cbp & 15, cbp_chroma = (cbp >> 4) & 3;
+                uint16_t cab_cbp = (uint16_t)cbp;
+                if (cbp > 0) {
+                    if (cabac_dec_qp_delta(&cab, state, &cur_qp, &prev_dqp) < 0) return -1;
+                    m->qp = (uint8_t)cur_qp;
+                    m->coeff_offset = total_nz_slots;
+                    int used = cabac_dec_4x4_residual(
+                        d, &cab, state, mx, my, cbp_luma, cbp_chroma, 1,
+                        &d->h_nz_blocks[total_nz_slots * 16u], &m->block_mask, &m->luma_nz_mask, &cab_cbp
+                    );
+                    if (used < 0 || (int)total_nz_slots + used > max_nz_cap) return -1;
+                    total_nz_slots += (uint32_t)used;
+                } else {
+                    prev_dqp = 0;
+                    m->qp = (uint8_t)cur_qp;
+                    zero_mb_nz(d, mx, my, 0);
+                }
+                for (int b = 0; b < 16; b++) m->ref_idx[b] = -1;
+                d->mb_cbp[mb_idx] = cab_cbp;
+            } else {
+                uint32_t im = raw_mb_type - 1u;
+                m->mb_kind = 1;
+                m->pred_mode = (uint8_t)(im & 3u);
+                int cbp_chroma = (int)((im >> 2) % 3u);
+                int cbp_luma = (im >= 12u) ? 15 : 0;
+                m->chroma_mode = (uint8_t)cabac_dec_chroma_mode(&cab, state, d, mx, my);
+                if (cabac_dec_qp_delta(&cab, state, &cur_qp, &prev_dqp) < 0) return -1;
+                m->qp = (uint8_t)cur_qp;
+                for (int b = 0; b < 16; b++) m->ref_idx[b] = -1;
+
+                uint16_t cab_cbp = (uint16_t)((cbp_chroma << 4) | cbp_luma);
+                m->coeff_offset = total_nz_slots;
+                int used = cabac_dec_i16_residual(
+                    d, &cab, state, mx, my, cbp_luma, cbp_chroma,
+                    &d->h_nz_blocks[total_nz_slots * 16u], &m->block_mask, &m->luma_nz_mask, &cab_cbp
+                );
+                if (used < 0 || (int)total_nz_slots + used > max_nz_cap) return -1;
+                total_nz_slots += (uint32_t)used;
+                d->mb_cbp[mb_idx] = cab_cbp;
+            }
+        } else {
+            m->mb_kind = 0;
+            if (raw_mb_type == 0) {
+                int ridx = cabac_dec_ref_idx(d, &cab, state, mx, my, 0, 0, num_ref_l0_active);
+                if (ridx < 0) return -1;
+                int dx = 0, dy = 0;
+                if (cabac_dec_mvd_part(d, &cab, state, mx, my, 0, 0, 4, 4, &dx, &dy) < 0) return -1;
+                int16_t pmvx, pmvy;
+                predict_mv_dec(d, mx, my, 0, 0, 16, 16, ridx, &pmvx, &pmvy, NULL, NULL);
+                int16_t mvx = (int16_t)(pmvx + dx), mvy = (int16_t)(pmvy + dy);
+                for (int b = 0; b < 16; b++) {
+                    m->ref_idx[b] = (int8_t)ridx; m->mvx[b] = mvx; m->mvy[b] = mvy;
+                }
+            } else if (raw_mb_type == 1) {
+                int r0 = cabac_dec_ref_idx(d, &cab, state, mx, my, 0, 0, num_ref_l0_active);
+                if (r0 < 0) return -1;
+                for (int qy = 0; qy < 2; qy++) for (int qx = 0; qx < 4; qx++) {
+                    m->ref_idx[raster_to_z_c(qx, qy)] = (int8_t)r0;
+                }
+                int r1 = cabac_dec_ref_idx(d, &cab, state, mx, my, 0, 2, num_ref_l0_active);
+                if (r1 < 0) return -1;
+                for (int qy = 2; qy < 4; qy++) for (int qx = 0; qx < 4; qx++) {
+                    m->ref_idx[raster_to_z_c(qx, qy)] = (int8_t)r1;
+                }
+                int d0x = 0, d0y = 0, d1x = 0, d1y = 0;
+                if (cabac_dec_mvd_part(d, &cab, state, mx, my, 0, 0, 4, 2, &d0x, &d0y) < 0) return -1;
+                int16_t pmvx, pmvy;
+                predict_mv_dec(d, mx, my, 0, 0, 16, 8, r0, &pmvx, &pmvy, NULL, NULL);
+                int16_t mv0x = (int16_t)(pmvx + d0x), mv0y = (int16_t)(pmvy + d0y);
+                for (int qy = 0; qy < 2; qy++) for (int qx = 0; qx < 4; qx++) {
+                    int b = raster_to_z_c(qx, qy);
+                    m->mvx[b] = mv0x; m->mvy[b] = mv0y;
+                }
+                if (cabac_dec_mvd_part(d, &cab, state, mx, my, 0, 2, 4, 2, &d1x, &d1y) < 0) return -1;
+                predict_mv_dec(d, mx, my, 0, 8, 16, 8, r1, &pmvx, &pmvy, NULL, NULL);
+                int16_t mv1x = (int16_t)(pmvx + d1x), mv1y = (int16_t)(pmvy + d1y);
+                for (int qy = 2; qy < 4; qy++) for (int qx = 0; qx < 4; qx++) {
+                    int b = raster_to_z_c(qx, qy);
+                    m->mvx[b] = mv1x; m->mvy[b] = mv1y;
+                }
+            } else if (raw_mb_type == 2) {
+                int r0 = cabac_dec_ref_idx(d, &cab, state, mx, my, 0, 0, num_ref_l0_active);
+                if (r0 < 0) return -1;
+                for (int qy = 0; qy < 4; qy++) for (int qx = 0; qx < 2; qx++) {
+                    m->ref_idx[raster_to_z_c(qx, qy)] = (int8_t)r0;
+                }
+                int r1 = cabac_dec_ref_idx(d, &cab, state, mx, my, 2, 0, num_ref_l0_active);
+                if (r1 < 0) return -1;
+                for (int qy = 0; qy < 4; qy++) for (int qx = 2; qx < 4; qx++) {
+                    m->ref_idx[raster_to_z_c(qx, qy)] = (int8_t)r1;
+                }
+                int d0x = 0, d0y = 0, d1x = 0, d1y = 0;
+                if (cabac_dec_mvd_part(d, &cab, state, mx, my, 0, 0, 2, 4, &d0x, &d0y) < 0) return -1;
+                int16_t pmvx, pmvy;
+                predict_mv_dec(d, mx, my, 0, 0, 8, 16, r0, &pmvx, &pmvy, NULL, NULL);
+                int16_t mv0x = (int16_t)(pmvx + d0x), mv0y = (int16_t)(pmvy + d0y);
+                for (int qy = 0; qy < 4; qy++) for (int qx = 0; qx < 2; qx++) {
+                    int b = raster_to_z_c(qx, qy);
+                    m->mvx[b] = mv0x; m->mvy[b] = mv0y;
+                }
+                if (cabac_dec_mvd_part(d, &cab, state, mx, my, 2, 0, 2, 4, &d1x, &d1y) < 0) return -1;
+                predict_mv_dec(d, mx, my, 8, 0, 8, 16, r1, &pmvx, &pmvy, NULL, NULL);
+                int16_t mv1x = (int16_t)(pmvx + d1x), mv1y = (int16_t)(pmvy + d1y);
+                for (int qy = 0; qy < 4; qy++) for (int qx = 2; qx < 4; qx++) {
+                    int b = raster_to_z_c(qx, qy);
+                    m->mvx[b] = mv1x; m->mvy[b] = mv1y;
+                }
+            } else { /* P_8x8 */
+                int sub_type[4], ridx[4];
+                for (int q = 0; q < 4; q++) {
+                    if (cabac_dec_bin(&cab, &state[21])) sub_type[q] = 0;
+                    else if (!cabac_dec_bin(&cab, &state[22])) sub_type[q] = 1;
+                    else sub_type[q] = cabac_dec_bin(&cab, &state[23]) ? 2 : 3;
+                }
+                for (int q = 0; q < 4; q++) {
+                    int bx4 = (q & 1) * 2, by4 = (q >> 1) * 2;
+                    ridx[q] = cabac_dec_ref_idx(d, &cab, state, mx, my, bx4, by4, num_ref_l0_active);
+                    if (ridx[q] < 0) return -1;
+                    for (int py = 0; py < 2; py++) for (int px = 0; px < 2; px++) {
+                        m->ref_idx[raster_to_z_c(bx4 + px, by4 + py)] = (int8_t)ridx[q];
+                    }
+                }
+                for (int q = 0; q < 4; q++) {
+                    int qx0 = (q & 1) * 8, qy0 = (q >> 1) * 8;
+                    int st = sub_type[q];
+                    int nsub = (st == 0) ? 1 : ((st == 3) ? 4 : 2);
+                    int sw = (st == 0 || st == 1) ? 8 : 4;
+                    int sh = (st == 0 || st == 2) ? 8 : 4;
+                    for (int sp = 0; sp < nsub; sp++) {
+                        int sx0 = qx0 + ((st == 2 || st == 3) ? ((sp & 1) * 4) : 0);
+                        int sy0 = qy0 + ((st == 1) ? (sp * 4) : ((st == 3) ? ((sp >> 1) * 4) : 0));
+                        int dx = 0, dy = 0;
+                        if (cabac_dec_mvd_part(d, &cab, state, mx, my, sx0 >> 2, sy0 >> 2, sw >> 2, sh >> 2, &dx, &dy) < 0) {
+                            return -1;
+                        }
+                        int16_t pmvx, pmvy;
+                        predict_mv_dec(d, mx, my, sx0, sy0, sw, sh, ridx[q], &pmvx, &pmvy, NULL, NULL);
+                        int16_t mvx = (int16_t)(pmvx + dx), mvy = (int16_t)(pmvy + dy);
+                        for (int py = 0; py < (sh >> 2); py++) {
+                            for (int px = 0; px < (sw >> 2); px++) {
+                                int b = raster_to_z_c((sx0 >> 2) + px, (sy0 >> 2) + py);
+                                m->mvx[b] = mvx; m->mvy[b] = mvy;
+                            }
+                        }
+                    }
+                }
+            }
+
+            int cbp = cabac_dec_cbp(&cab, state, d, mx, my, 0);
+            int cbp_luma = cbp & 15, cbp_chroma = (cbp >> 4) & 3;
+            uint16_t cab_cbp = (uint16_t)cbp;
+            if (cbp > 0) {
+                if (cabac_dec_qp_delta(&cab, state, &cur_qp, &prev_dqp) < 0) return -1;
+                m->qp = (uint8_t)cur_qp;
+                m->coeff_offset = total_nz_slots;
+                int used = cabac_dec_4x4_residual(
+                    d, &cab, state, mx, my, cbp_luma, cbp_chroma, 0,
+                    &d->h_nz_blocks[total_nz_slots * 16u], &m->block_mask, &m->luma_nz_mask, &cab_cbp
+                );
+                if (used < 0 || (int)total_nz_slots + used > max_nz_cap) return -1;
+                total_nz_slots += (uint32_t)used;
+            } else {
+                prev_dqp = 0;
+                m->qp = (uint8_t)cur_qp;
+                zero_mb_nz(d, mx, my, 0);
+            }
+            d->mb_cbp[mb_idx] = cab_cbp;
+        }
+
+        int eos = cabac_dec_terminate(&cab);
+        if (cab.err) return -1;
+        mb_idx++;
+        if (eos) break;
+    }
+
+    *out_nz_slots = total_nz_slots;
+    *out_pcm_mbs = total_pcm_mbs;
+    *out_intra_cnt = intra_mb_cnt;
+    return 0;
+}
+
+static int parse_pred_weight_table_p(Cu264BitReader *br, int num_ref_l0_active) {
+    uint32_t luma_denom = br_get_ue(br);
+    uint32_t chroma_denom = br_get_ue(br);
+    if (luma_denom > 7u || chroma_denom > 7u) return -1;
+    int luma_ident = 1 << luma_denom;
+    int chroma_ident = 1 << chroma_denom;
+    int non_identity = 0;
+    for (int i = 0; i < num_ref_l0_active; i++) {
+        if (br_get_bits(br, 1)) {
+            int w = br_get_se(br);
+            int o = br_get_se(br);
+            if (w != luma_ident || o != 0) non_identity = 1;
+        }
+        if (br_get_bits(br, 1)) {
+            for (int c = 0; c < 2; c++) {
+                int w = br_get_se(br);
+                int o = br_get_se(br);
+                if (w != chroma_ident || o != 0) non_identity = 1;
+            }
+        }
+    }
+    return non_identity ? -1 : 0;
+}
+
 static int parse_and_launch_slice(
     Cu264DecCtx *d, Cu264BitReader *br, int nal_ref_idc, int nal_type, int copy_to_host,
     int *out_is_idr, int *out_frame_num, double *out_parse_ms, double *out_gpu_ms
@@ -993,6 +1732,9 @@ static int parse_and_launch_slice(
         memset(d->nz_u, 0, (size_t)d->num_mbs * 4u);
         memset(d->nz_v, 0, (size_t)d->num_mbs * 4u);
         memset(d->mb_slice_id, 0, (size_t)d->num_mbs * sizeof(uint16_t));
+        memset(d->mb_skip, 0, (size_t)d->num_mbs);
+        memset(d->mb_cbp, 0, (size_t)d->num_mbs * sizeof(uint16_t));
+        memset(d->mb_mvd, 0, (size_t)d->num_mbs * 16u * 2u);
         d->cur_slice_id = 0;
         d->pic_has_started = 1;
     }
@@ -1046,6 +1788,10 @@ static int parse_and_launch_slice(
         }
     }
 
+    if (slice_type == 0 && pps->weighted_pred_flag) {
+        if (parse_pred_weight_table_p(br, num_ref_l0_active) < 0) return -1;
+    }
+
     // Decoded reference picture marking (parse before slice_qp_delta!)
     int clear_refs_after = 0;
     int no_output_prior = 0;
@@ -1075,6 +1821,12 @@ static int parse_and_launch_slice(
         }
     }
 
+    int cabac_init_idc = 0;
+    if (pps->entropy_coding_mode && slice_type != 2) {
+        cabac_init_idc = (int)br_get_ue(br);
+        if (cabac_init_idc > 2) return -1;
+    }
+
     int cur_qp = 26 + pps->pic_init_qp_minus26 + br_get_se(br);
     int disable_deblock = 0, alpha_off = 0, beta_off = 0;
     if (pps->deblocking_control_present) {
@@ -1092,7 +1844,13 @@ static int parse_and_launch_slice(
     int intra_mb_cnt = 0;
     int max_nz_cap = d->num_mbs * 27;
 
-    while (mb_idx < d->num_mbs) {
+    if (pps->entropy_coding_mode) {
+        if (parse_slice_mbs_cabac(
+                d, br, pps, slice_type, cabac_init_idc, first_mb, num_ref_l0_active,
+                cur_qp, &total_nz_slots, &total_pcm_mbs, &intra_mb_cnt) < 0) {
+            return -1;
+        }
+    } else while (mb_idx < d->num_mbs) {
         if (slice_type == 0) {
             int skip_run = (int)br_get_ue(br);
             for (int k = 0; k < skip_run && mb_idx < d->num_mbs; k++) {
