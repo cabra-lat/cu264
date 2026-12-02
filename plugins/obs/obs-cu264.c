@@ -87,6 +87,7 @@ static obs_properties_t *obs_cu264_properties(void *unused) {
     );
     obs_property_list_add_string(profile, "baseline (Constrained Baseline, CAVLC)", "baseline");
     obs_property_list_add_string(profile, "main (Main Profile, CABAC)", "main");
+    obs_property_list_add_string(profile, "high (Constrained High, 8x8 + CABAC)", "high");
 
     obs_properties_add_int(props, "device_id", "CUDA Device ID (-1 = auto)", -1, 16, 1);
     return props;

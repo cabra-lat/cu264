@@ -370,7 +370,7 @@ def run_cu264_encoder_test(enable_deblock: int, preset: str = "medium", profile:
 
     LIB.cu264_enc_destroy(enc)
     deblock_str = "deblock" if enable_deblock else "nodeblock"
-    entropy_str = "CABAC" if profile == "main" else "CAVLC"
+    entropy_str = "CABAC" if profile in ("main", "high") else "CAVLC"
     h264_path = TMPD / (f"cu264_v2_{profile}_{preset}_{deblock_str}.h264")
     h264_path.write_bytes(bytes(out_bytes))
 
@@ -550,6 +550,14 @@ def main():
     verify_ffprobe_profile("cu264_self_main_superfast", p_main_sup, "Main")
     verify_bitexact("cu264_self_main_medium", p_main_med, 1280, 720)
     verify_bitexact("cu264_self_main_superfast", p_main_sup, 1280, 720)
+
+    # Constrained High Profile (8x8 Transforms, Intra_8x8, CABAC) Self Roundtrip
+    p_high_med, _ = run_cu264_encoder_test(enable_deblock=1, preset="medium", profile="high", n=60)
+    p_high_sup, _ = run_cu264_encoder_test(enable_deblock=1, preset="superfast", profile="high", n=60)
+    verify_ffprobe_profile("cu264_self_high_medium", p_high_med, "High")
+    verify_ffprobe_profile("cu264_self_high_superfast", p_high_sup, "High")
+    verify_bitexact("cu264_self_high_medium", p_high_med, 1280, 720)
+    verify_bitexact("cu264_self_high_superfast", p_high_sup, 1280, 720)
 
     # Milestone 3 Gate B: cu264 Decoder vs ffmpeg on external libx264 Baseline & Main bitstreams!
     x264_1 = TMPD / ("test_x264_720_deb_ref3.h264")

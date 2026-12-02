@@ -4,23 +4,26 @@
 
 ---
 
-## Pipeline Overview (16 CUDA Kernels)
+## Pipeline Overview (22 CUDA Kernels)
 
 ```text
   Host NV12/YUV420p ──► [Pinned Staging] ─┐
   GPU CUdeviceptr   ──► [Direct 0-Copy or k_enc_stage_yuv / k_enc_stage_rgb32 (NV12/I420/BGRA/RGBA)]
                                           ▼
                                CUDA Compute (sm_50 PTX via Persistent Wavefronts + CUDA Graph, Primary Context)
-                               ├── k_pframe_me             (Coarse+Fine, Qpel SATD, P_16x8/8x16, Temporal PMV, P-Intra)
-                               ├── k_pframe_encode_mb      (Shared Qpel MC, 4x4 DCT/Quant/IDCT, AQ, JVT-B118)
-                               ├── k_iframe_persistent     (Row-stealing persistent I_16x16 + SIMT-parallel 9-mode I_4x4)
-                               ├── k_iframe_i16_persistent (Low-latency persistent I_16x16 IDR for ultrafast)
-                               ├── k_p_intra_persistent    (Persistent I_16x16 Intra fallback inside P-frames)
-                               ├── k_aq_resolve            (Effective MB QP propagation for deblocking)
-                               └── k_deblock_enc_persistent (Persistent 32T/MB ITU-T Sec. 8.7 filter; *_diag fallbacks kept)
+                               ├── k_pframe_me               (Coarse+Fine, Qpel SATD, P_16x8/8x16, Temporal PMV, P-Intra)
+                               ├── k_pframe_encode_mb        (Shared Qpel MC, 4x4/8x8 DCT/Quant/IDCT + RDO, AQ, JVT-B118)
+                               ├── k_iframe_persistent       (Row-stealing persistent I_16x16 + SIMT-parallel 9-mode I_4x4)
+                               ├── k_iframe_i16_persistent   (Low-latency persistent I_16x16 IDR for ultrafast)
+                               ├── k_p_intra_persistent      (Persistent I_16x16 Intra fallback inside P-frames)
+                               ├── k_iframe_high_persistent  (Constrained High filtered I_8x8 + I_4x4 + I_16x16)
+                               ├── k_iframe_high_fast_persistent (Fast Constrained High I_8x8 + I_16x16)
+                               ├── k_p_intra_high_persistent (Constrained High P-intra I_8x8 + I_4x4 + I_16x16)
+                               ├── k_aq_resolve              (Effective MB QP propagation for deblocking)
+                               └── k_deblock_enc_persistent  (Persistent 32T/MB ITU-T Sec. 8.7 filter; *_diag fallbacks kept)
                                       │
                                       ▼
-                              CPU 64-bit SWAR CAVLC or Main CABAC Pack ──► .h264 (overlapped with GPU deblocking)
+                              CPU 64-bit SWAR CAVLC or Main/High CABAC Pack ──► .h264 (overlapped with GPU deblocking)
 
   .h264 AU  ──► CPU RBSP + Slice + CAVLC/CABAC Parser (I/P/B, POC 0/1/2 Reorder + Flush)
             └──► CUDA Compute (sm_50 PTX via Per-DPB CUDA Graphs)
@@ -50,6 +53,7 @@ All conformance tests verify 0 `ffmpeg` decode errors and exact pixel equality (
 - `libx264_baseline_640x360_crop_nodeblock` (`640×360` cropped from `368`, 24 frames, `refs=1`, deblocking OFF)
 - `libx264_baseline_640x360_crop_refs3_deblock` (`640×360` cropped from `368`, 24 frames, `refs=3`, deblocking ON)
 - `cu264_self_main_medium` & `cu264_self_main_superfast` (`1280×720`, 60 frames each, Main Profile `CABAC`)
+- `cu264_self_high_medium` & `cu264_self_high_superfast` (`1280×720`, 60 frames each, Constrained High Profile `8×8` + `CABAC`)
 - `libx264_main_720p_refs3_deblock`, `libx264_main_640x360_crop_nodeblock`, & `libx264_main_640x360_weightp2_fade` (`profile=main`, `CABAC`, `refs=3`, `P_8x8`, explicit weighted P prediction)
 - `libx264_high_720p_8x8_jvt_weightp2` & `libx264_high_640x360_cavlc_8x8` (`profile=high`, `8×8` IDCT, filtered `I_8x8`, JVT scaling matrices, CABAC & CAVLC)
 - `libx264_main_640x360_bf3_spatial_weightb`, `libx264_high_720p_bf3_pyramid_temporal`, `libx264_high_640x360_bf3_pyramid_auto_opengop`, `libx264_high_640x360_bf3_cavlc_spatial`, & `explicit_weighted_bipred_idc1_64x16` (`B`-slices, `b-pyramid`, `open-gop`, Spatial/Temporal Direct, explicit/implicit weighted B pred, POC reordering)

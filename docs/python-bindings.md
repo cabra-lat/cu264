@@ -32,7 +32,7 @@ print(f"CUDA ready={ok}, GPU={gpu_name}")
 
 w, h = 1280, 720
 with cu264.Encoder(w, h, fps=60, bitrate_kbps=4500, preset="superfast", profile="baseline") as enc, \
-     cu264.Decoder() as dec:  # profile="main" selects CABAC Main Profile
+     cu264.Decoder() as dec:  # profile="main" (CABAC) or "high" (Constrained High 8x8 + CABAC)
     y = np.zeros((h, w), dtype=np.uint8)
     uv = np.full((h // 2, w), 128, dtype=np.uint8)
 

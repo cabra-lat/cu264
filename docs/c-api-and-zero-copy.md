@@ -31,7 +31,7 @@ gcc -std=c11 app.c $(pkg-config --cflags --libs cu264) -o app
 Cu264EncConfig cfg;
 cu264_enc_config_default(&cfg, 1920, 1080, 60, 8000);
 cu264_enc_config_preset(&cfg, "superfast"); /* ultrafast..slow */
-cu264_enc_config_profile(&cfg, "baseline"); /* "baseline" (CAVLC) or "main" (CABAC) */
+cu264_enc_config_profile(&cfg, "baseline"); /* "baseline" (CAVLC), "main" (CABAC), or "high" (Constrained High 8x8 + CABAC) */
 cfg.device_id = -1; /* -1 = CU264_DEVICE env or GPU 0 */
 
 void *enc = cu264_enc_create(&cfg);

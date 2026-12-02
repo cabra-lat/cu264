@@ -53,7 +53,7 @@ static void usage(const char *prog) {
         "           [--preset medium] [--profile baseline] [--device N] [--zero-copy] [--pacing]\n"
         "  %s --version | --help\n"
         "\nPresets:  ultrafast, superfast, veryfast, faster, fast, medium (default), slow\n"
-        "Profiles: baseline (Constrained Baseline, default), main (Main Profile + CABAC)\n"
+        "Profiles: baseline (Constrained Baseline, default), main (Main + CABAC), high (Constrained High 8x8 + CABAC)\n"
         "Input:    Raw NV12, YUV420p/I420, or YUV4MPEG2 (.y4m, auto-detected on files & stdin)\n"
         "License GPLv2+: GNU GPL version 2 or later; NO WARRANTY <https://github.com/cabra-lat/cu264>.\n",
         prog, prog, prog, prog, prog);
@@ -261,7 +261,7 @@ static int cmd_encode(int argc, char **argv) {
         return 1;
     }
     if (cu264_enc_config_profile(&cfg, profile_name) != 0) {
-        fprintf(stderr, "Unsupported --profile '%s' (supported: baseline, main)\n", profile_name);
+        fprintf(stderr, "Unsupported --profile '%s' (supported: baseline, main, high)\n", profile_name);
         if (!stdin_in) fclose(fi);
         return 1;
     }
@@ -620,7 +620,7 @@ static int cmd_bench(int argc, char **argv) {
         return 1;
     }
     if (cu264_enc_config_profile(&cfg, profile_name) != 0) {
-        fprintf(stderr, "Unsupported --profile '%s' (supported: baseline, main)\n", profile_name);
+        fprintf(stderr, "Unsupported --profile '%s' (supported: baseline, main, high)\n", profile_name);
         return 1;
     }
     void *enc = cu264_enc_create(&cfg);

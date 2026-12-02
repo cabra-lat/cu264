@@ -114,7 +114,7 @@ cu264 decode -i out.h264 -o out.nv12 --nv12
 
 ### Presets & Options
 - `--preset`: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium` *(default)*, `slow`
-- `--profile`: `baseline` *(Constrained Baseline / CAVLC, default)*, `main` *(Main Profile / CABAC)*
+- `--profile`: `baseline` *(Constrained Baseline / CAVLC, default)*, `main` *(Main Profile / CABAC)*, `high` *(Constrained High / `8×8` + CABAC)*
 - Expert overrides: `--no-deblock`, `--no-halfpel`, `--no-p-intra`
 
 ### Built-in Benchmarks (`host`, `--zero-copy`, and livestream `--pacing`)

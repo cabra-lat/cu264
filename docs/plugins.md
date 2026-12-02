@@ -43,7 +43,7 @@ gst-launch-1.0 videotestsrc num-buffers=60 ! \
 ### `cu264enc` Properties
 - `bitrate` (`guint`, kbps, default `4500`, live-updatable during playback)
 - `preset` (`gchararray`, `ultrafast`..`slow`, default `medium`)
-- `profile` (`gchararray`, `baseline` (CAVLC, default) or `main` (CABAC))
+- `profile` (`gchararray`, `baseline` (CAVLC, default), `main` (CABAC), or `high` (Constrained High `8×8` + CABAC))
 - `gop-size` (`gint`, IDR interval in frames; `0` = `fps`)
 - `device-id` (`gint`, CUDA GPU index; `-1` = auto / `CU264_DEVICE`)
 - `deblock`, `halfpel`, `p-intra` (`gboolean` overrides)
@@ -79,7 +79,7 @@ cmake --build build-obs --config Release
 - **Windows:**
   Copy the standalone `plugins\obs-cu264.dll` from the release ZIP straight into `%APPDATA%\obs-studio\plugins\obs-cu264\bin\64bit\` (or `C:\Program Files\obs-studio\obs-plugins\64bit\`). No extra `cu264.dll` copy is needed alongside it.
 
-Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu264 H.264 (CUDA Compute)`** (supports **NV12** and **I420**, profiles `baseline` / `main` (CABAC), presets `ultrafast..slow`, keyframe interval, GPU selection, and live bitrate updates via `OBS_ENCODER_CAP_DYN_BITRATE`).
+Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu264 H.264 (CUDA Compute)`** (supports **NV12** and **I420**, profiles `baseline` / `main` / `high` (Constrained High `8×8` + CABAC), presets `ultrafast..slow`, keyframe interval, GPU selection, and live bitrate updates via `OBS_ENCODER_CAP_DYN_BITRATE`).
 
 ### Testing the OBS Plugin
 - **Real `libobs` registration/properties/defaults (non-mocked, used in CI on Linux & Windows):**

@@ -90,6 +90,7 @@ typedef uint64_t CUdeviceptr;
 #define CU264_MEF_FAST_WIN   (1 << 8)  /* 47x47 integer-only shared load (no 6-tap halo) */
 #define CU264_MEF_SLOW_RDO   (1 << 9)  /* relaxed split / intra RDO thresholds */
 #define CU264_PF_NO_AQ       (1 << 8)  /* OR'd into qp arg of k_pframe_encode_mb */
+#define CU264_PF_HIGH_8X8    (1 << 9)  /* OR'd into qp arg of k_pframe_encode_mb (High 8x8 RDO) */
 
 typedef CUresult (CU264_CUDAAPI *pfn_cuInit)(unsigned int);
 typedef CUresult (CU264_CUDAAPI *pfn_cuDeviceGetCount)(int *);
@@ -207,8 +208,10 @@ typedef struct {
     uint32_t coeff_offset; /* slot index into d_nz_blocks[] (16 int16_t per slot) */
     int16_t  mv1x;         /* partition 1 quarter-pel X MV (P_16x8 bottom / P_8x16 right) */
     int16_t  mv1y;         /* partition 1 quarter-pel Y MV */
-    uint8_t  i4_modes[16]; /* I_4x4 Z-order 0..15 intra prediction modes (0..8) */
-} Cu264EncMbMeta;          /* sizeof == 40 */
+    uint8_t  i4_modes[16]; /* I_4x4/I_8x8 Z-order 0..15 intra prediction modes (0..8) */
+    uint8_t  transform_8x8;/* 1 = High Profile 8x8 luma transform, 0 = 4x4 */
+    uint8_t  pad[3];
+} Cu264EncMbMeta;          /* sizeof == 44 */
 
 typedef struct {
     uint8_t  mb_kind;           /* 0=Inter, 1=I_16x16, 2=I_4x4, 3=I_PCM */

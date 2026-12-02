@@ -67,7 +67,7 @@ static GstStaticPadTemplate enc_src_template = GST_STATIC_PAD_TEMPLATE(
         "video/x-h264, "
         "stream-format = (string) byte-stream, "
         "alignment = (string) au, "
-        "profile = (string) { constrained-baseline, main }"
+        "profile = (string) { constrained-baseline, main, high }"
     )
 );
 
@@ -199,7 +199,8 @@ static gboolean gst_cu264_enc_set_format(GstVideoEncoder *encoder, GstVideoCodec
     }
     self->input_state = gst_video_codec_state_ref(state);
 
-    const char *caps_profile = (cfg.profile == CU264_PROFILE_MAIN) ? "main" : "constrained-baseline";
+    const char *caps_profile = (cfg.profile == CU264_PROFILE_HIGH) ? "high"
+                             : ((cfg.profile == CU264_PROFILE_MAIN) ? "main" : "constrained-baseline");
     GstCaps *out_caps = gst_caps_new_simple(
         "video/x-h264",
         "stream-format", G_TYPE_STRING, "byte-stream",
@@ -295,7 +296,7 @@ static void gst_cu264_enc_class_init(GstCu264EncClass *klass) {
         g_param_spec_string("preset", "Preset", "Encoder speed/quality preset (ultrafast..slow)", "medium",
                             (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
     g_object_class_install_property(gobj_class, ENC_PROP_PROFILE,
-        g_param_spec_string("profile", "Profile", "H.264 profile (baseline, main)", "baseline",
+        g_param_spec_string("profile", "Profile", "H.264 profile (baseline, main, high)", "baseline",
                             (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
     g_object_class_install_property(gobj_class, ENC_PROP_GOP_SIZE,
         g_param_spec_int("gop-size", "GOP Size", "IDR interval in frames (0 = fps)", 0, 250, 0,

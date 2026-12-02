@@ -54,7 +54,7 @@ def main():
     w, h, nf = 640, 360, 16
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
-        for fmt, profile in (("NV12", "baseline"), ("I420", "baseline"), ("NV12", "main")):
+        for fmt, profile in (("NV12", "baseline"), ("I420", "baseline"), ("NV12", "main"), ("NV12", "high")):
             tag = f"{fmt.lower()}_{profile}"
             h264_out = td_p / f"gst_{tag}.h264"
             dec_out = td_p / f"gst_{tag}_dec.nv12"
@@ -69,12 +69,13 @@ def main():
             ]
             subprocess.run(pipeline, env=env, check=True)
 
-            if profile == "main":
+            if profile in ("main", "high"):
                 prof = subprocess.check_output(
                     ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=profile", "-of", "csv=p=0", str(h264_out)],
                     text=True,
                 ).strip()
-                assert "Main" in prof, f"Expected Main profile from GStreamer, got {prof!r}"
+                expected_prof = "High" if profile == "high" else "Main"
+                assert expected_prof in prof, f"Expected {expected_prof} profile from GStreamer, got {prof!r}"
 
             ff_frames = decode_ffmpeg_nv12(h264_out, w, h)
             dec_raw = dec_out.read_bytes()

@@ -30,6 +30,8 @@ typedef struct {
     int16_t  mv1x;
     int16_t  mv1y;
     uint8_t  i4_modes[16];
+    uint8_t  transform_8x8;
+    uint8_t  pad[3];
 } Cu264EncMbMeta;
 
 typedef struct {
@@ -92,6 +94,17 @@ __constant__ uint8_t c_inv_zig[16] = {
     0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14, 15
 };
 
+__constant__ uint8_t c_inv_zig8[64] = {
+     0,  1,  5,  6, 14, 15, 27, 28,
+     2,  4,  7, 13, 16, 26, 29, 42,
+     3,  8, 12, 17, 25, 30, 41, 43,
+     9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54,
+    20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61,
+    35, 36, 48, 49, 57, 58, 62, 63
+};
+
 __constant__ uint32_t c_i4_pred_lut[9][16] = {
     {0x04005,0x04006,0x04007,0x04008,0x04005,0x04006,0x04007,0x04008,0x04005,0x04006,0x04007,0x04008,0x04005,0x04006,0x04007,0x04008},
     {0x04003,0x04003,0x04003,0x04003,0x04002,0x04002,0x04002,0x04002,0x04001,0x04001,0x04001,0x04001,0x04000,0x04000,0x04000,0x04000},
@@ -129,6 +142,15 @@ __constant__ int c_V8[6][6] = {
     {28, 25, 45, 26, 35, 33},
     {32, 28, 51, 30, 40, 38},
     {36, 32, 58, 34, 46, 43}
+};
+
+__constant__ int c_MF8[6][6] = {
+    {13107, 11428, 5243, 12222, 8389, 7740},
+    {11916, 10826, 4793, 11058, 7490, 7145},
+    {10082,  8943, 3995,  9675, 6355, 5993},
+    { 9362,  8228, 3728,  8931, 5992, 5629},
+    { 8192,  7346, 3290,  7740, 5243, 4889},
+    { 7282,  6428, 2893,  6830, 4559, 4320}
 };
 
 __constant__ int c_chroma_qp[52] = {
@@ -213,6 +235,57 @@ __device__ __forceinline__ int dequant8x8_coeff(int zval, int qp_mod, int qp_div
     return (zval * ls + (1 << (5 - qp_div))) >> (6 - qp_div);
 }
 
+__device__ void fdct8_1d(const int x[8], int out[8], int stride) {
+    int a0 = x[0] + x[7], a7 = x[0] - x[7];
+    int a1 = x[1] + x[6], a6 = x[1] - x[6];
+    int a2 = x[2] + x[5], a5 = x[2] - x[5];
+    int a3 = x[3] + x[4], a4 = x[3] - x[4];
+    int b0 = a0 + a3, b3 = a0 - a3;
+    int b1 = a1 + a2, b2 = a1 - a2;
+    out[0 * stride] = b0 + b1;
+    out[4 * stride] = b0 - b1;
+    out[2 * stride] = b2 + (b3 << 1);
+    out[6 * stride] = b3 - (b2 << 1);
+    out[1 * stride] = 12 * a7 + 10 * a6 +  6 * a5 +  3 * a4;
+    out[3 * stride] = 10 * a7 -  3 * a6 - 12 * a5 -  6 * a4;
+    out[5 * stride] =  6 * a7 - 12 * a6 +  3 * a5 + 10 * a4;
+    out[7 * stride] =  3 * a7 -  6 * a6 + 10 * a5 - 12 * a4;
+}
+
+__device__ void idct8_1d(const int d[8], int out[8]) {
+    int e0 = d[0] + d[4];
+    int e2 = d[0] - d[4];
+    int e4 = (d[2] >> 1) - d[6];
+    int e6 = d[2] + (d[6] >> 1);
+    int b0 = e0 + e6, b2 = e2 + e4, b4 = e2 - e4, b6 = e0 - e6;
+    int a1 = -d[3] + d[5] - d[7] - (d[7] >> 1);
+    int a3 =  d[1] + d[7] - d[3] - (d[3] >> 1);
+    int a5 = -d[1] + d[7] + d[5] + (d[5] >> 1);
+    int a7 =  d[3] + d[5] + d[1] + (d[1] >> 1);
+    int b1 = a1 + (a7 >> 2);
+    int b3 = a3 + (a5 >> 2);
+    int b5 = (a3 >> 2) - a5;
+    int b7 = a7 - (a1 >> 2);
+    out[0] = b0 + b7; out[1] = b2 + b5; out[2] = b4 + b3; out[3] = b6 + b1;
+    out[4] = b6 - b1; out[5] = b4 - b3; out[6] = b2 - b5; out[7] = b0 - b7;
+}
+
+__device__ __forceinline__ int quant8_coeff_dq(
+    int val, int r, int c, int qp_mod, int qp_div, int is_intra, int *out_dq
+) {
+    int rc = (r << 3) | c;
+    int pc = pos_class8(rc);
+    int qb = 16 + qp_div + 3 * (r & 1) + 3 * (c & 1);
+    uint64_t f = (1ULL << qb) / (is_intra ? 3ULL : 6ULL);
+    int sgn = val < 0 ? -1 : 1;
+    uint64_t aval = (uint64_t)(val < 0 ? -val : val);
+    int lvl = (int)((aval * (uint64_t)c_MF8[qp_mod][pc] + f) >> qb);
+    if (lvl > 2047) lvl = 2047;
+    int qlvl = sgn * lvl;
+    *out_dq = qlvl ? dequant8x8_coeff(qlvl, qp_mod, qp_div, rc, 16) : 0;
+    return qlvl;
+}
+
 __device__ void idct8x8_add_clip(const int16_t *z, int qp_mod, int qp_div, const uint8_t *s8, const int pred[64], uint8_t *dst, int stride) {
     int d[64];
     #pragma unroll
@@ -223,45 +296,121 @@ __device__ void idct8x8_add_clip(const int16_t *z, int qp_mod, int qp_div, const
     }
     int m[64];
     #pragma unroll
-    for (int r = 0; r < 8; r++) {
-        const int *in = &d[r * 8];
-        int e0 = in[0] + in[4];
-        int e2 = in[0] - in[4];
-        int e4 = (in[2] >> 1) - in[6];
-        int e6 = in[2] + (in[6] >> 1);
-        int b0 = e0 + e6, b2 = e2 + e4, b4 = e2 - e4, b6 = e0 - e6;
-        int a1 = -in[3] + in[5] - in[7] - (in[7] >> 1);
-        int a3 =  in[1] + in[7] - in[3] - (in[3] >> 1);
-        int a5 = -in[1] + in[7] + in[5] + (in[5] >> 1);
-        int a7 =  in[3] + in[5] + in[1] + (in[1] >> 1);
-        int b1 = a1 + (a7 >> 2);
-        int b3 = a3 + (a5 >> 2);
-        int b5 = (a3 >> 2) - a5;
-        int b7 = a7 - (a1 >> 2);
-        int *row = &m[r * 8];
-        row[0] = b0 + b7; row[1] = b2 + b5; row[2] = b4 + b3; row[3] = b6 + b1;
-        row[4] = b6 - b1; row[5] = b4 - b3; row[6] = b2 - b5; row[7] = b0 - b7;
-    }
+    for (int r = 0; r < 8; r++) idct8_1d(&d[r * 8], &m[r * 8]);
     #pragma unroll
     for (int c = 0; c < 8; c++) {
-        int c0 = m[0 * 8 + c], c1 = m[1 * 8 + c], c2 = m[2 * 8 + c], c3 = m[3 * 8 + c];
-        int c4 = m[4 * 8 + c], c5 = m[5 * 8 + c], c6 = m[6 * 8 + c], c7 = m[7 * 8 + c];
-        int e0 = c0 + c4, e2 = c0 - c4;
-        int e4 = (c2 >> 1) - c6, e6 = c2 + (c6 >> 1);
-        int b0 = e0 + e6, b2 = e2 + e4, b4 = e2 - e4, b6 = e0 - e6;
-        int a1 = -c3 + c5 - c7 - (c7 >> 1);
-        int a3 =  c1 + c7 - c3 - (c3 >> 1);
-        int a5 = -c1 + c7 + c5 + (c5 >> 1);
-        int a7 =  c3 + c5 + c1 + (c1 >> 1);
-        int b1 = a1 + (a7 >> 2);
-        int b3 = a3 + (a5 >> 2);
-        int b5 = (a3 >> 2) - a5;
-        int b7 = a7 - (a1 >> 2);
-        int o[8] = { b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7 };
+        int col[8] = {
+            m[0 * 8 + c], m[1 * 8 + c], m[2 * 8 + c], m[3 * 8 + c],
+            m[4 * 8 + c], m[5 * 8 + c], m[6 * 8 + c], m[7 * 8 + c]
+        };
+        int o[8];
+        idct8_1d(col, o);
         for (int r = 0; r < 8; r++) {
             dst[r * stride + c] = (uint8_t)clampi(pred[r * 8 + c] + ((o[r] + 32) >> 6), 0, 255);
         }
     }
+}
+
+__device__ __forceinline__ void intra8_filter_borders(
+    const int T[16], const int L[8], int TL,
+    int have_l, int have_t, int have_tl,
+    uint8_t TF[16], uint8_t LF[8], uint8_t d8[17]
+) {
+    int tlf = TL;
+    if (have_tl) {
+        if (have_t && have_l) tlf = (L[0] + 2 * TL + T[0] + 2) >> 2;
+        else if (have_t)      tlf = (3 * TL + T[0] + 2) >> 2;
+        else if (have_l)      tlf = (L[0] + 3 * TL + 2) >> 2;
+    }
+    if (have_t) {
+        TF[0] = (uint8_t)(have_tl ? ((TL + 2 * T[0] + T[1] + 2) >> 2) : ((3 * T[0] + T[1] + 2) >> 2));
+        for (int i = 1; i < 15; i++) TF[i] = (uint8_t)((T[i - 1] + 2 * T[i] + T[i + 1] + 2) >> 2);
+        TF[15] = (uint8_t)((T[14] + 3 * T[15] + 2) >> 2);
+    } else {
+        for (int i = 0; i < 16; i++) TF[i] = 128;
+    }
+    if (have_l) {
+        LF[0] = (uint8_t)(have_tl ? ((TL + 2 * L[0] + L[1] + 2) >> 2) : ((3 * L[0] + L[1] + 2) >> 2));
+        for (int i = 1; i < 7; i++) LF[i] = (uint8_t)((L[i - 1] + 2 * L[i] + L[i + 1] + 2) >> 2);
+        LF[7] = (uint8_t)((L[6] + 3 * L[7] + 2) >> 2);
+    } else {
+        for (int i = 0; i < 8; i++) LF[i] = 128;
+    }
+    for (int i = 0; i < 8; i++) {
+        d8[i] = LF[7 - i];
+        d8[9 + i] = TF[i];
+    }
+    d8[8] = (uint8_t)tlf;
+}
+
+__device__ int intra8_pred_sample(
+    int mode, int x, int y,
+    const uint8_t TF[16], const uint8_t LF[8], const uint8_t d8[17],
+    int have_t, int have_l
+) {
+    if (mode == 0) return (int)TF[x];
+    if (mode == 1) return (int)LF[y];
+    if (mode == 2) {
+        if (have_t && have_l) {
+            int s = 0;
+            for (int i = 0; i < 8; i++) s += (int)TF[i] + (int)LF[i];
+            return (s + 8) >> 4;
+        }
+        if (have_t) {
+            int s = 0;
+            for (int i = 0; i < 8; i++) s += (int)TF[i];
+            return (s + 4) >> 3;
+        }
+        if (have_l) {
+            int s = 0;
+            for (int i = 0; i < 8; i++) s += (int)LF[i];
+            return (s + 4) >> 3;
+        }
+        return 128;
+    }
+    if (mode == 3) {
+        if (x == 7 && y == 7) return ((int)TF[14] + 3 * (int)TF[15] + 2) >> 2;
+        int s = x + y;
+        return ((int)TF[s] + 2 * (int)TF[s + 1] + (int)TF[s + 2] + 2) >> 2;
+    }
+    if (mode == 4) {
+        int idx = 8 + x - y;
+        return ((int)d8[idx - 1] + 2 * (int)d8[idx] + (int)d8[idx + 1] + 2) >> 2;
+    }
+    if (mode == 5) {
+        int zVR = 2 * x - y;
+        if (zVR >= 0 && (zVR & 1) == 0) {
+            int k = 8 + (zVR >> 1);
+            return ((int)d8[k] + (int)d8[k + 1] + 1) >> 1;
+        }
+        if (zVR > 0) {
+            int k = 9 + (zVR >> 1);
+            return ((int)d8[k - 1] + 2 * (int)d8[k] + (int)d8[k + 1] + 2) >> 2;
+        }
+        return ((int)d8[8 + zVR] + 2 * (int)d8[8 + zVR + 1] + (int)d8[8 + zVR + 2] + 2) >> 2;
+    }
+    if (mode == 6) {
+        int zHD = 2 * y - x;
+        if (zHD >= 0 && (zHD & 1) == 0) {
+            int k = 8 - (zHD >> 1);
+            return ((int)d8[k] + (int)d8[k - 1] + 1) >> 1;
+        }
+        if (zHD > 0) {
+            int k = 7 - (zHD >> 1);
+            return ((int)d8[k + 1] + 2 * (int)d8[k] + (int)d8[k - 1] + 2) >> 2;
+        }
+        return ((int)d8[7 - zHD - 1] + 2 * (int)d8[7 - zHD] + (int)d8[7 - zHD + 1] + 2) >> 2;
+    }
+    if (mode == 7) {
+        int k = x + (y >> 1);
+        if ((y & 1) == 0) return ((int)TF[k] + (int)TF[k + 1] + 1) >> 1;
+        return ((int)TF[k] + 2 * (int)TF[k + 1] + (int)TF[k + 2] + 2) >> 2;
+    }
+    int zHU = x + 2 * y;
+    if (zHU > 13) return (int)LF[7];
+    if (zHU == 13) return ((int)LF[6] + 3 * (int)LF[7] + 2) >> 2;
+    if ((zHU & 1) == 0) return ((int)LF[zHU >> 1] + (int)LF[(zHU >> 1) + 1] + 1) >> 1;
+    return ((int)LF[zHU >> 1] + 2 * (int)LF[(zHU >> 1) + 1] + (int)LF[(zHU >> 1) + 2] + 2) >> 2;
 }
 
 /* ── Exact ITU-T H.264 6-Tap Luma Quarter-Pel Interpolation ── */
@@ -1892,19 +2041,57 @@ __device__ __forceinline__ int aq_mb_qp(
     return clampi(qp + off, 10, 51);
 }
 
-__device__ __forceinline__ int decimate_score4(const int16_t *z, int start) {
+__device__ __forceinline__ int enc_raster_to_z(int bx4, int by4) {
+    return ((by4 & 2) << 2) | ((bx4 & 2) << 1) | ((by4 & 1) << 1) | (bx4 & 1);
+}
+
+__device__ __forceinline__ int decimate_score_n(const int16_t *z, int start, int n) {
     static const uint8_t ds_tbl[16] = {3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     int score = 0;
-    int idx = 15;
+    int idx = n - 1;
     while (idx >= start && z[idx] == 0) idx--;
     while (idx >= start) {
         int v = (int)z[idx--];
         if (v < -1 || v > 1) return 9;
         int run = 0;
         while (idx >= start && z[idx] == 0) { idx--; run++; }
-        score += (int)ds_tbl[run];
+        if (run < 16) score += (int)ds_tbl[run];
     }
     return score;
+}
+
+__device__ __forceinline__ int decimate_score4(const int16_t *z, int start) {
+    return decimate_score_n(z, start, 16);
+}
+
+__device__ __forceinline__ int decimate_score8(const int16_t *z) {
+    return decimate_score_n(z, 0, 64);
+}
+
+__device__ __forceinline__ void pack_8x8_nz_blocks(
+    int16_t * __restrict__ nz_blocks, uint32_t coeff_off, uint32_t mask,
+    const int16_t *s_zz8, const int16_t s_zz[27][16], int tid
+) {
+    int luma_slots = 4 * __popc(mask & 0x0Fu);
+    for (int q = 0; q < 4; q++) {
+        if ((mask >> q) & 1u) {
+            int rank = 4 * __popc(mask & ((1u << q) - 1u));
+            uint32_t dst_idx = (coeff_off + (uint32_t)rank) * 16u;
+            nz_blocks[dst_idx + tid]      = s_zz8[q * 64 + tid];
+            nz_blocks[dst_idx + tid + 32] = s_zz8[q * 64 + tid + 32];
+        }
+    }
+    static const uint8_t c_order_c[11] = { 2,3,4,5, 6,7,8,9, 99, 0,1 };
+    if (tid >= 16 && tid < 27 && ((mask >> tid) & 1u)) {
+        int my_ord = c_order_c[tid - 16];
+        int rank = 0;
+        for (int blk = 16; blk < 27; blk++) {
+            if (((mask >> blk) & 1u) && c_order_c[blk - 16] < my_ord) rank++;
+        }
+        uint32_t dst_idx = (coeff_off + (uint32_t)(luma_slots + rank)) * 16u;
+        #pragma unroll
+        for (int k = 0; k < 16; k++) nz_blocks[dst_idx + k] = s_zz[tid][k];
+    }
 }
 
 /* ── Encoder Kernel 2: Inter P-MB Encode (Supports Quarter-Pel MC) ── */
@@ -1933,6 +2120,14 @@ extern "C" __global__ void k_pframe_encode_mb(
     __shared__ uint8_t s_luma_ref[21 * 22];
     __shared__ int16_t s_luma_h6[21 * 16];
     __shared__ uint8_t s_pred[24][16];
+    __shared__ union { uint8_t u8[256]; uint32_t u32[64]; } s_rec4_u;
+    __shared__ union { uint8_t u8[256]; uint32_t u32[64]; } s_rec8_u;
+#define s_rec4 (s_rec4_u.u8)
+#define s_rec8 (s_rec8_u.u8)
+    __shared__ int     s_dct8[4][64];
+    __shared__ int16_t s_zz8[4][64];
+    __shared__ int     s_has_nz8[4];
+    __shared__ uint8_t s_use_t8;
     __shared__ int s_chroma_dc[8];
     __shared__ int16_t s_zz[27][16];
     __shared__ uint32_t s_nz_mask;
@@ -1942,6 +2137,7 @@ extern "C" __global__ void k_pframe_encode_mb(
     };
 
     int no_aq = (qp >> 8) & 1;
+    int high_8x8 = (qp >> 9) & 1;
     qp &= 0xFF;
     int mv0x = (int)meta[mb_idx].mvx;
     int mv0y = (int)meta[mb_idx].mvy;
@@ -1956,6 +2152,10 @@ extern "C" __global__ void k_pframe_encode_mb(
 
     int dq[16];
     int has_nz = 0;
+    int sse4_loc = 0;
+    int nz_c4_loc = 0;
+    int qp_mod = qp % 6;
+    int qp_div = qp / 6;
     int bx = ((tid & 1) | ((tid & 4) >> 1)) * 4;
     int by = (((tid & 2) >> 1) | ((tid & 8) >> 2)) * 4;
     int gx = mb_x * 16 + bx;
@@ -2036,8 +2236,6 @@ extern "C" __global__ void k_pframe_encode_mb(
         }
         forward_dct4x4(res);
 
-        int qp_mod = qp % 6;
-        int qp_div = qp / 6;
         int qbits = 15 + qp_div;
         int f = (1 << qbits) / 6;
         #pragma unroll
@@ -2068,7 +2266,20 @@ extern "C" __global__ void k_pframe_encode_mb(
                 for (int k = 0; k < 16; k++) dq[k] = 0;
             }
         }
-        inverse_dct4x4_add_clip_u32(dq, s_pred[tid], &recon_y[gy * w + gx], w);
+        if (high_8x8) {
+            inverse_dct4x4_add_clip_u32(dq, s_pred[tid], &s_rec4[by * 16 + bx], 16);
+            if (has_nz) {
+                for (int k = 0; k < 16; k++) if (s_zz[tid][k] != 0) nz_c4_loc++;
+            }
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) {
+                    int diff = (int)src_y[(gy + r) * w + (gx + c)] - (int)s_rec4[(by + r) * 16 + (bx + c)];
+                    sse4_loc += diff * diff;
+                }
+            }
+        } else {
+            inverse_dct4x4_add_clip_u32(dq, s_pred[tid], &recon_y[gy * w + gx], w);
+        }
     } else if (tid < 24) {
         int ix, fx, iy, fy;
         int c_p1 = (part == 1) ? (b >= 2) : ((part == 2) ? (b & 1) : 0);
@@ -2179,27 +2390,147 @@ extern "C" __global__ void k_pframe_encode_mb(
     }
 
     uint32_t ballot24 = __ballot_sync(0xFFFFFFFFu, (tid < 24) && has_nz);
+    if (tid == 0) s_use_t8 = 0;
+
+    if (high_8x8) {
+        int q = tid >> 3;
+        int lc = tid & 7;
+        int bx8 = (q & 1) * 8;
+        int by8 = (q >> 1) * 8;
+        int x_line[8], dct_line[8];
+
+        #pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int b4 = enc_raster_to_z((bx8 + c) >> 2, (by8 + lc) >> 2);
+            int sv = (int)src_y[(mb_y * 16 + by8 + lc) * w + (mb_x * 16 + bx8 + c)];
+            int pv = (int)s_pred[b4][(lc & 3) * 4 + (c & 3)];
+            x_line[c] = sv - pv;
+        }
+        fdct8_1d(x_line, &s_dct8[q][lc * 8], 1);
+        __syncthreads();
+
+        #pragma unroll
+        for (int r = 0; r < 8; r++) x_line[r] = s_dct8[q][r * 8 + lc];
+        fdct8_1d(x_line, dct_line, 1);
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            int dq_v = 0;
+            int ql = quant8_coeff_dq(dct_line[r], r, lc, qp_mod, qp_div, 0, &dq_v);
+            s_zz8[q][c_inv_zig8[(r << 3) | lc]] = (int16_t)ql;
+            s_dct8[q][(r << 3) | lc] = dq_v;
+        }
+        __syncthreads();
+
+        if (tid < 4) {
+            int qnz = 0;
+            for (int k = 0; k < 64; k++) {
+                if (s_zz8[tid][k] != 0) { qnz = 1; break; }
+            }
+            if (qp >= 14 && qnz && decimate_score8(s_zz8[tid]) < 4) {
+                qnz = 0;
+                for (int k = 0; k < 64; k++) s_zz8[tid][k] = 0;
+            }
+            s_has_nz8[tid] = qnz;
+        }
+        __syncthreads();
+
+        if (s_has_nz8[q]) {
+            idct8_1d(&s_dct8[q][lc * 8], dct_line);
+            #pragma unroll
+            for (int c = 0; c < 8; c++) s_dct8[q][lc * 8 + c] = dct_line[c];
+        }
+        __syncthreads();
+
+        int sse8_loc = 0, nz_c8_loc = 0;
+        if (s_has_nz8[q]) {
+            #pragma unroll
+            for (int r = 0; r < 8; r++) x_line[r] = s_dct8[q][r * 8 + lc];
+            idct8_1d(x_line, dct_line);
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                int b4 = enc_raster_to_z((bx8 + lc) >> 2, (by8 + r) >> 2);
+                int pv = (int)s_pred[b4][(r & 3) * 4 + (lc & 3)];
+                int rec_v = clampi(pv + ((dct_line[r] + 32) >> 6), 0, 255);
+                s_rec8[(by8 + r) * 16 + (bx8 + lc)] = (uint8_t)rec_v;
+                int d = (int)src_y[(mb_y * 16 + by8 + r) * w + (mb_x * 16 + bx8 + lc)] - rec_v;
+                sse8_loc += d * d;
+            }
+            for (int k = 0; k < 8; k++) {
+                if (s_zz8[q][lc * 8 + k] != 0) nz_c8_loc++;
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                int b4 = enc_raster_to_z((bx8 + lc) >> 2, (by8 + r) >> 2);
+                int rec_v = (int)s_pred[b4][(r & 3) * 4 + (lc & 3)];
+                s_rec8[(by8 + r) * 16 + (bx8 + lc)] = (uint8_t)rec_v;
+                int d = (int)src_y[(mb_y * 16 + by8 + r) * w + (mb_x * 16 + bx8 + lc)] - rec_v;
+                sse8_loc += d * d;
+            }
+        }
+
+        int tot_sse4 = sse4_loc, tot_nz4 = nz_c4_loc;
+        int tot_sse8 = sse8_loc, tot_nz8 = nz_c8_loc;
+        #pragma unroll
+        for (int off = 1; off <= 16; off <<= 1) {
+            tot_sse4 += __shfl_xor_sync(0xFFFFFFFFu, tot_sse4, off);
+            tot_nz4  += __shfl_xor_sync(0xFFFFFFFFu, tot_nz4, off);
+            tot_sse8 += __shfl_xor_sync(0xFFFFFFFFu, tot_sse8, off);
+            tot_nz8  += __shfl_xor_sync(0xFFFFFFFFu, tot_nz8, off);
+        }
+        uint32_t cbp8 = ((uint32_t)(s_has_nz8[0] ? 1 : 0)) |
+                        ((uint32_t)(s_has_nz8[1] ? 2 : 0)) |
+                        ((uint32_t)(s_has_nz8[2] ? 4 : 0)) |
+                        ((uint32_t)(s_has_nz8[3] ? 8 : 0));
+        if (tid == 0) {
+            float lam2 = 0.85f * exp2f((float)(qp - 12) / 3.0f);
+            int act4 = __popc(ballot24 & 0xFFFFu);
+            int cost4 = tot_sse4 + (int)(lam2 * (float)(3 * tot_nz4 + 2 * act4) + 0.5f);
+            int cost8 = tot_sse8 + (int)(lam2 * (float)(3 * tot_nz8 + 1) + 0.5f);
+            s_use_t8 = (cbp8 != 0 && cost8 <= cost4) ? 1u : 0u;
+        }
+        __syncthreads();
+
+        const uint8_t *win_rec = s_use_t8 ? s_rec8 : s_rec4;
+        int copy_y = tid >> 1;
+        int copy_x = (tid & 1) * 8;
+        *(uint32_t *)&recon_y[(mb_y * 16 + copy_y) * w + (mb_x * 16 + copy_x + 0)] = *(const uint32_t *)&win_rec[copy_y * 16 + copy_x + 0];
+        *(uint32_t *)&recon_y[(mb_y * 16 + copy_y) * w + (mb_x * 16 + copy_x + 4)] = *(const uint32_t *)&win_rec[copy_y * 16 + copy_x + 4];
+    }
+
     if (tid == 0) {
-        uint32_t mask = ballot24 & 0x00FFFFFFu;
         int cb_dc_nz = (s_zz[25][0] | s_zz[25][1] | s_zz[25][2] | s_zz[25][3]) != 0;
         int cr_dc_nz = (s_zz[26][0] | s_zz[26][1] | s_zz[26][2] | s_zz[26][3]) != 0;
-        if (cb_dc_nz) mask |= (1u << 25);
-        if (cr_dc_nz) mask |= (1u << 26);
-
-        uint8_t cbp_luma = 0;
-        for (int q = 0; q < 4; q++) {
-            if ((mask >> (q * 4)) & 0xFu) cbp_luma |= (1u << q);
-        }
-        int any_c_ac = (mask & 0x00FF0000u) != 0;
+        uint32_t c_mask = (ballot24 & 0x00FF0000u) | (cb_dc_nz ? (1u << 25) : 0u) | (cr_dc_nz ? (1u << 26) : 0u);
+        int any_c_ac = (ballot24 & 0x00FF0000u) != 0;
         int any_c_dc = cb_dc_nz || cr_dc_nz;
         uint8_t cbp_chroma = any_c_ac ? 2 : (any_c_dc ? 1 : 0);
 
+        uint32_t mask, num_slots;
+        uint8_t cbp_luma = 0;
+        if (s_use_t8) {
+            uint32_t luma8 = ((s_has_nz8[0] ? 1u : 0u) | (s_has_nz8[1] ? 2u : 0u) |
+                              (s_has_nz8[2] ? 4u : 0u) | (s_has_nz8[3] ? 8u : 0u));
+            cbp_luma = (uint8_t)luma8;
+            mask = luma8 | c_mask;
+            meta[mb_idx].luma_nz_mask = (uint16_t)(((luma8 & 1u) ? 0x000Fu : 0u) | ((luma8 & 2u) ? 0x00F0u : 0u) |
+                                                   ((luma8 & 4u) ? 0x0F00u : 0u) | ((luma8 & 8u) ? 0xF000u : 0u));
+            meta[mb_idx].transform_8x8 = 1;
+            num_slots = 4u * (uint32_t)__popc(luma8) + (uint32_t)__popc(c_mask);
+        } else {
+            mask = (ballot24 & 0x0000FFFFu) | c_mask;
+            for (int q = 0; q < 4; q++) {
+                if ((mask >> (q * 4)) & 0xFu) cbp_luma |= (1u << q);
+            }
+            meta[mb_idx].luma_nz_mask = (uint16_t)(mask & 0xFFFFu);
+            meta[mb_idx].transform_8x8 = 0;
+            num_slots = (uint32_t)__popc(mask);
+        }
+
         meta[mb_idx].cbp_luma = cbp_luma;
         meta[mb_idx].cbp_chroma = cbp_chroma;
-        meta[mb_idx].luma_nz_mask = (uint16_t)(mask & 0xFFFFu);
         meta[mb_idx].block_mask = mask;
 
-        uint32_t num_slots = (uint32_t)__popc(mask);
         uint32_t off = num_slots > 0 ? atomicAdd(nz_count, num_slots) : 0;
         meta[mb_idx].coeff_offset = off;
         s_nz_mask = mask;
@@ -2209,33 +2540,36 @@ extern "C" __global__ void k_pframe_encode_mb(
 
     uint32_t mask = s_nz_mask;
     if (mask != 0) {
-        static const uint8_t c_order[27] = {
-            0,1,2,3, 4,5,6,7, 8,9,10,11, 12,13,14,15,
-            18,19,20,21, 22,23,24,25, 26, 16, 17
-        };
-        if (tid < 27 && ((mask >> tid) & 1u)) {
-            int my_ord = c_order[tid];
-            int rank = 0;
-            for (int blk = 0; blk < 27; blk++) {
-                if (((mask >> blk) & 1u) && c_order[blk] < my_ord) rank++;
+        if (s_use_t8) {
+            pack_8x8_nz_blocks(nz_blocks, s_coeff_off, mask, &s_zz8[0][0], s_zz, tid);
+        } else {
+            static const uint8_t c_order[27] = {
+                0,1,2,3, 4,5,6,7, 8,9,10,11, 12,13,14,15,
+                18,19,20,21, 22,23,24,25, 26, 16, 17
+            };
+            if (tid < 27 && ((mask >> tid) & 1u)) {
+                int my_ord = c_order[tid];
+                int rank = 0;
+                for (int blk = 0; blk < 27; blk++) {
+                    if (((mask >> blk) & 1u) && c_order[blk] < my_ord) rank++;
+                }
+                uint32_t dst_idx = (s_coeff_off + (uint32_t)rank) * 16u;
+                #pragma unroll
+                for (int k = 0; k < 16; k++) nz_blocks[dst_idx + k] = s_zz[tid][k];
             }
-            uint32_t dst_idx = (s_coeff_off + (uint32_t)rank) * 16u;
-            #pragma unroll
-            for (int k = 0; k < 16; k++) nz_blocks[dst_idx + k] = s_zz[tid][k];
         }
     }
+#undef s_rec4
+#undef s_rec8
 }
 
-/* ── Encoder Kernel 3: Wavefront Intra I_16x16 (Full Frame OR Intra-in-P) ── */
-__device__ __forceinline__ int enc_raster_to_z(int bx4, int by4) {
-    return ((by4 & 2) << 2) | ((bx4 & 2) << 1) | ((by4 & 1) << 1) | (bx4 & 1);
-}
+/* ── Encoder Kernel 3: Wavefront Intra (Full Frame OR Intra-in-P; I_16x16 / I_4x4 / High I_8x8) ── */
 
 __device__ __forceinline__ uint8_t ld_vol_u8(const uint8_t *p, int use_vol) {
     return use_vol ? *((const volatile uint8_t *)p) : *p;
 }
 
-template<int ALLOW_I4, int VOLATILE_NEIGH>
+template<int ALLOW_I4, int ALLOW_I8, int VOLATILE_NEIGH>
 __device__ __forceinline__ void intra_mb_step(
     const uint8_t * __restrict__ src_y,
     const uint8_t * __restrict__ src_uv,
@@ -2264,21 +2598,29 @@ __device__ __forceinline__ void intra_mb_step(
     __shared__ uint8_t s_top_y[16], s_left_y[16];
     __shared__ uint8_t s_top_u[8], s_left_u[8], s_top_v[8], s_left_v[8];
     __shared__ uint8_t s_src_y[16 * 16];
-    __shared__ uint8_t s_i4_buf[ALLOW_I4 ? 292 : 1]; // [0..255] rec_y, [256..271] modes, [272..275] tr_y, [276..289] D[14]
+    __shared__ uint8_t s_i4_buf[(ALLOW_I4 || ALLOW_I8) ? 296 : 1]; // [0..255] rec_y, [256..271] modes, [272..279] tr_y, [280..293] D[14]
+    __shared__ uint8_t s_i8_rec[ALLOW_I8 ? 256 : 1];
+    __shared__ uint8_t s_i8_modes[ALLOW_I8 ? 16 : 1];
+    __shared__ int16_t s_i8_zz[ALLOW_I8 ? 256 : 64];
+    __shared__ int     s_i8_dct[ALLOW_I8 ? 64 : 8];
+    __shared__ uint8_t s_i8_pred[ALLOW_I8 ? 64 : 8];
+    __shared__ uint8_t s_i8_TF[ALLOW_I8 ? 16 : 16];
+    __shared__ uint8_t s_i8_LF[ALLOW_I8 ? 8 : 8];
+    __shared__ uint8_t s_i8_d8[ALLOW_I8 ? 17 : 17];
     __shared__ int s_y_dc[16];
     __shared__ int s_c_dc[8];
-    __shared__ int s_dc_y, s_pl_y[3], s_best_i16, s_p_mpm;
+    __shared__ int s_dc_y, s_pl_y[3], s_best_i16, s_best_i8, s_p_mpm;
     __shared__ int s_u_dc[4], s_v_dc[4], s_pl_u[3], s_pl_v[3];
     __shared__ uint8_t s_ymode, s_cmode;
     __shared__ uint8_t s_tl_y, s_tl_u, s_tl_v;
     __shared__ int16_t s_zz[27][16];
-    __shared__ uint32_t s_nz_mask, s_coeff_off, s_i4_mask;
+    __shared__ uint32_t s_nz_mask, s_coeff_off, s_i4_mask, s_i8_mask;
 
     if (tid < 16) {
         s_top_y[tid]  = (mb_y > 0) ? ld_vol_u8(&recon_y[(mb_y * 16 - 1) * w + (mb_x * 16 + tid)], VOLATILE_NEIGH) : 128;
         s_left_y[tid] = (mb_x > 0) ? ld_vol_u8(&recon_y[(mb_y * 16 + tid) * w + (mb_x * 16 - 1)], VOLATILE_NEIGH) : 128;
     }
-    if (ALLOW_I4 && tid < 4) {
+    if ((ALLOW_I4 || ALLOW_I8) && tid < (ALLOW_I8 ? 8 : 4)) {
         s_i4_buf[272 + tid] = (mb_y > 0 && mb_x + 1 < mb_w)
             ? ld_vol_u8(&recon_y[(mb_y * 16 - 1) * w + (mb_x * 16 + 16 + tid)], VOLATILE_NEIGH) : 128;
     }
@@ -2294,6 +2636,7 @@ __device__ __forceinline__ void intra_mb_step(
         s_tl_u = tl ? ld_vol_u8(&recon_u[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
         s_tl_v = tl ? ld_vol_u8(&recon_v[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
         s_i4_mask = 0;
+        s_i8_mask = 0;
     }
     __syncthreads();
 
@@ -2486,15 +2829,181 @@ __device__ __forceinline__ void intra_mb_step(
     int qp_mod = qp % 6, qp_div = qp / 6;
     int qpc_mod = qpc % 6, qpc_div = qpc / 6;
     int i4_won = 0;
+    int i8_won = 0;
+    int lam = (int)(0.6f * exp2f((float)(qp - 12) / 6.0f) + 0.5f);
+    if (lam < 1) lam = 1;
+
+    if (ALLOW_I8) {
+        int best_i16 = s_best_i16;
+        int i8_cost_accum = lam * 4;
+        if (best_i16 > lam * 24) {
+            int q = 0;
+            for (; q < 4; q++) {
+                int bx8 = q & 1, by8 = q >> 1;
+                int bx = bx8 * 8, by = by8 * 8;
+                int have_l = (bx8 > 0) ? 1 : (mb_x > 0);
+                int have_t = (by8 > 0) ? 1 : (mb_y > 0);
+                int have_tr = (by8 == 0) ? ((bx8 == 0) ? (mb_y > 0) : (mb_y > 0 && mb_x + 1 < mb_w)) : ((bx8 == 0) ? 1 : 0);
+                int have_tl = (bx8 > 0 && by8 > 0) ? 1
+                            : ((bx8 == 0 && by8 > 0) ? (mb_x > 0)
+                            : ((bx8 > 0 && by8 == 0) ? (mb_y > 0)
+                            : (mb_x > 0 && mb_y > 0)));
+                if (tid == 0) {
+                    int T[16], L[8], TL = 128;
+                    if (have_t) {
+                        for (int i = 0; i < 8; i++) {
+                            T[i] = (by8 > 0) ? (int)s_i8_rec[ALLOW_I8 ? ((by - 1) * 16 + bx + i) : 0] : (int)s_top_y[bx + i];
+                        }
+                        if (have_tr) {
+                            for (int i = 0; i < 8; i++) {
+                                T[8 + i] = (by8 > 0)
+                                    ? (int)s_i8_rec[ALLOW_I8 ? ((by - 1) * 16 + bx + 8 + i) : 0]
+                                    : ((bx8 == 0) ? (int)s_top_y[bx + 8 + i] : (int)s_i4_buf[272 + i]);
+                            }
+                        } else {
+                            for (int i = 8; i < 16; i++) T[i] = T[7];
+                        }
+                    } else {
+                        for (int i = 0; i < 16; i++) T[i] = 128;
+                    }
+                    if (have_l) {
+                        for (int i = 0; i < 8; i++) {
+                            L[i] = (bx8 > 0) ? (int)s_i8_rec[ALLOW_I8 ? ((by + i) * 16 + (bx - 1)) : 0] : (int)s_left_y[by + i];
+                        }
+                    } else {
+                        for (int i = 0; i < 8; i++) L[i] = 128;
+                    }
+                    if (have_tl) {
+                        TL = (bx8 > 0 && by8 > 0) ? (int)s_i8_rec[ALLOW_I8 ? ((by - 1) * 16 + (bx - 1)) : 0]
+                           : ((bx8 == 0 && by8 > 0) ? (int)s_left_y[by - 1]
+                           : ((bx8 > 0 && by8 == 0) ? (int)s_top_y[bx - 1] : (int)s_tl_y));
+                    }
+                    intra8_filter_borders(T, L, TL, have_l, have_t, have_tl, s_i8_TF, s_i8_LF, s_i8_d8);
+
+                    int mode_a = -1, mode_b = -1;
+                    if (bx8 > 0) mode_a = (int)s_i8_modes[ALLOW_I8 ? enc_raster_to_z(1, by8 * 2) : 0];
+                    else if (mb_x > 0) {
+                        uint8_t is_ia = ld_vol_u8(&meta[mb_idx - 1].is_intra, VOLATILE_NEIGH);
+                        mode_a = (is_ia == 2) ? (int)ld_vol_u8(&meta[mb_idx - 1].i4_modes[enc_raster_to_z(3, by8 * 2)], VOLATILE_NEIGH) : 2;
+                    }
+                    if (by8 > 0) mode_b = (int)s_i8_modes[ALLOW_I8 ? enc_raster_to_z(bx8 * 2, 1) : 0];
+                    else if (mb_y > 0) {
+                        uint8_t is_ib = ld_vol_u8(&meta[mb_idx - mb_w].is_intra, VOLATILE_NEIGH);
+                        mode_b = (is_ib == 2) ? (int)ld_vol_u8(&meta[mb_idx - mb_w].i4_modes[enc_raster_to_z(bx8 * 2, 3)], VOLATILE_NEIGH) : 2;
+                    }
+                    s_p_mpm = (mode_a < 0 || mode_b < 0) ? 2 : (mode_a < mode_b ? mode_a : mode_b);
+                }
+                __syncwarp();
+
+                int mpm = s_p_mpm;
+                int avail = 0;
+                if (tid < 9) {
+                    if (tid == 0 || tid == 3 || tid == 7) avail = have_t;
+                    else if (tid == 1 || tid == 8) avail = have_l;
+                    else if (tid == 2) avail = 1;
+                    else avail = (have_t && have_l);
+                }
+                int packed = 0x7fffffff;
+                if (avail) {
+                    int cost_m = (tid == mpm) ? lam : (4 * lam);
+                    for (int sy = 0; sy < 8; sy += 4) {
+                        for (int sx = 0; sx < 8; sx += 4) {
+                            int sres[16];
+                            #pragma unroll
+                            for (int py = 0; py < 4; py++) {
+                                #pragma unroll
+                                for (int px = 0; px < 4; px++) {
+                                    int pv = intra8_pred_sample(tid, sx + px, sy + py, s_i8_TF, s_i8_LF, s_i8_d8, have_t, have_l);
+                                    sres[py * 4 + px] = (int)s_src_y[(by + sy + py) * 16 + (bx + sx + px)] - pv;
+                                }
+                            }
+                            cost_m += satd4x4(sres);
+                        }
+                    }
+                    packed = (cost_m << 4) | tid;
+                }
+                int p8 = __shfl_xor_sync(0xFFFFFFFFu, packed, 8); if (p8 < packed) packed = p8;
+                int p4 = __shfl_xor_sync(0xFFFFFFFFu, packed, 4); if (p4 < packed) packed = p4;
+                int p2 = __shfl_xor_sync(0xFFFFFFFFu, packed, 2); if (p2 < packed) packed = p2;
+                int p1 = __shfl_xor_sync(0xFFFFFFFFu, packed, 1); if (p1 < packed) packed = p1;
+                int best_p = __shfl_sync(0xFFFFFFFFu, packed, 0);
+                int bm = best_p & 15;
+                int bcost = best_p >> 4;
+                i8_cost_accum += bcost;
+                if (i8_cost_accum >= best_i16) break;
+
+                int x_line[8], dct_line[8];
+                if (tid < 8) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; c++) {
+                        int pv = intra8_pred_sample(bm, c, tid, s_i8_TF, s_i8_LF, s_i8_d8, have_t, have_l);
+                        s_i8_pred[ALLOW_I8 ? (tid * 8 + c) : 0] = (uint8_t)pv;
+                        x_line[c] = (int)s_src_y[(by + tid) * 16 + (bx + c)] - pv;
+                    }
+                    fdct8_1d(x_line, &s_i8_dct[ALLOW_I8 ? (tid * 8) : 0], 1);
+                }
+                __syncwarp();
+                int col_nz = 0;
+                if (tid < 8) {
+                    #pragma unroll
+                    for (int r = 0; r < 8; r++) x_line[r] = s_i8_dct[ALLOW_I8 ? (r * 8 + tid) : 0];
+                    fdct8_1d(x_line, dct_line, 1);
+                    #pragma unroll
+                    for (int r = 0; r < 8; r++) {
+                        int dq_v = 0;
+                        int ql = quant8_coeff_dq(dct_line[r], r, tid, qp_mod, qp_div, 1, &dq_v);
+                        s_i8_zz[ALLOW_I8 ? (q * 64 + c_inv_zig8[(r << 3) | tid]) : 0] = (int16_t)ql;
+                        s_i8_dct[ALLOW_I8 ? ((r << 3) | tid) : 0] = dq_v;
+                        if (ql != 0) col_nz = 1;
+                    }
+                }
+                int nz8 = (__ballot_sync(0xFFFFFFFFu, (tid < 8) && col_nz) != 0);
+                if (nz8) {
+                    if (tid < 8) {
+                        idct8_1d(&s_i8_dct[ALLOW_I8 ? (tid * 8) : 0], dct_line);
+                        #pragma unroll
+                        for (int c = 0; c < 8; c++) s_i8_dct[ALLOW_I8 ? (tid * 8 + c) : 0] = dct_line[c];
+                    }
+                    __syncwarp();
+                    if (tid < 8) {
+                        #pragma unroll
+                        for (int r = 0; r < 8; r++) x_line[r] = s_i8_dct[ALLOW_I8 ? (r * 8 + tid) : 0];
+                        idct8_1d(x_line, dct_line);
+                        #pragma unroll
+                        for (int r = 0; r < 8; r++) {
+                            int pv = (int)s_i8_pred[ALLOW_I8 ? (r * 8 + tid) : 0];
+                            s_i8_rec[ALLOW_I8 ? ((by + r) * 16 + (bx + tid)) : 0] =
+                                (uint8_t)clampi(pv + ((dct_line[r] + 32) >> 6), 0, 255);
+                        }
+                    }
+                } else if (tid < 8) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; c++) {
+                        s_i8_rec[ALLOW_I8 ? ((by + tid) * 16 + (bx + c)) : 0] = s_i8_pred[ALLOW_I8 ? (tid * 8 + c) : 0];
+                    }
+                }
+                if (tid == 0) {
+                    if (nz8) s_i8_mask |= (1u << q);
+                    for (int sy = 0; sy < 2; sy++) {
+                        for (int sx = 0; sx < 2; sx++) {
+                            s_i8_modes[ALLOW_I8 ? enc_raster_to_z(bx8 * 2 + sx, by8 * 2 + sy) : 0] = (uint8_t)bm;
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+            if (q == 4 && i8_cost_accum < best_i16) i8_won = 1;
+        }
+        if (tid == 0) s_best_i8 = i8_won ? i8_cost_accum : best_i16;
+        __syncwarp();
+    }
 
     if (ALLOW_I4) {
         uint8_t *s_rec_y = &s_i4_buf[0];
         uint8_t *s_i4_modes = &s_i4_buf[256];
         const uint8_t *s_tr_y = &s_i4_buf[272];
-        uint8_t *s_D = &s_i4_buf[276]; // [0..3]=L[3..0], [4]=TL, [5..12]=T[0..7], [13]=DC
-        int lam = (int)(0.6f * exp2f((float)(qp - 12) / 6.0f) + 0.5f);
-        if (lam < 1) lam = 1;
-        int best_i16 = s_best_i16;
+        uint8_t *s_D = &s_i4_buf[280]; // [0..3]=L[3..0], [4]=TL, [5..12]=T[0..7], [13]=DC
+        int best_i16 = (ALLOW_I8 && i8_won) ? s_best_i8 : s_best_i16;
         int i4_cost_accum = lam * 12;
 
         if (best_i16 > lam * 28) {
@@ -2631,14 +3140,20 @@ __device__ __forceinline__ void intra_mb_step(
                 }
                 __syncwarp();
             }
-            if (b == 16 && i4_cost_accum < best_i16) i4_won = 1;
+            if (b == 16 && i4_cost_accum < best_i16) {
+                i4_won = 1;
+                i8_won = 0;
+            }
         }
     }
 
+    int keep_nxn = i4_won || i8_won;
     int has_nz = 0;
     if (tid < 16) {
         if (i4_won) {
             has_nz = (int)((s_i4_mask >> tid) & 1u);
+        } else if (i8_won) {
+            has_nz = 0;
         } else {
             int bm = (int)s_ymode;
             int dc = s_dc_y, pa = s_pl_y[0], pb = s_pl_y[1], pc = s_pl_y[2];
@@ -2725,14 +3240,14 @@ __device__ __forceinline__ void intra_mb_step(
     }
 
     if (qp >= 14) {
-        int ds = ((tid < 16 && !i4_won && has_nz) || (tid >= 16 && tid < 24 && has_nz)) ? decimate_score4(s_zz[tid], 1) : 0;
+        int ds = ((tid < 16 && !keep_nxn && has_nz) || (tid >= 16 && tid < 24 && has_nz)) ? decimate_score4(s_zz[tid], 1) : 0;
         int q_ds = ds;
         q_ds += __shfl_xor_sync(0xFFFFFFFFu, q_ds, 1);
         q_ds += __shfl_xor_sync(0xFFFFFFFFu, q_ds, 2);
         int luma_ds = (tid < 16) ? q_ds : 0;
         luma_ds += __shfl_xor_sync(0xFFFFFFFFu, luma_ds, 4);
         luma_ds += __shfl_xor_sync(0xFFFFFFFFu, luma_ds, 8);
-        if (!i4_won && tid < 16 && has_nz && luma_ds < 6) {
+        if (!keep_nxn && tid < 16 && has_nz && luma_ds < 6) {
             has_nz = 0;
             #pragma unroll
             for (int k = 0; k < 16; k++) dq[k] = 0;
@@ -2745,7 +3260,7 @@ __device__ __forceinline__ void intra_mb_step(
     __syncthreads();
 
     if (tid == 0) {
-        if (!i4_won) {
+        if (!keep_nxn) {
             int dc_h[16];
             hadamard4x4_fwd(s_y_dc, dc_h);
             int qdc[16];
@@ -2812,6 +3327,12 @@ __device__ __forceinline__ void intra_mb_step(
             recon_y[(mb_y * 16 + r) * w + (mb_x * 16 + c)] = s_rec_y[idx];
         }
         if (tid < 16) meta[mb_idx].i4_modes[tid] = s_i4_modes[tid];
+    } else if (ALLOW_I8 && i8_won) {
+        for (int idx = tid; idx < 256; idx += 32) {
+            int r = idx >> 4, c = idx & 15;
+            recon_y[(mb_y * 16 + r) * w + (mb_x * 16 + c)] = s_i8_rec[ALLOW_I8 ? idx : 0];
+        }
+        if (tid < 16) meta[mb_idx].i4_modes[tid] = s_i8_modes[ALLOW_I8 ? tid : 0];
     } else if (tid < 16) {
         dq[0] = s_y_dc[(y_by >> 2) * 4 + (y_bx >> 2)];
         inverse_dct4x4_add_clip(dq, pred, &recon_y[y_gy * w + y_gx], w);
@@ -2824,37 +3345,49 @@ __device__ __forceinline__ void intra_mb_step(
 
     uint32_t ballot24 = __ballot_sync(0xFFFFFFFFu, (tid < 24) && has_nz);
     if (tid == 0) {
-        uint32_t mask = ballot24 & 0x00FFFFFFu;
-        int y_dc_nz = 0;
-        if (!i4_won) {
-            for (int k = 0; k < 16; k++) if (s_zz[24][k] != 0) y_dc_nz = 1;
-            if (y_dc_nz) mask |= (1u << 24);
-        }
         int cb_dc_nz = (s_zz[25][0] | s_zz[25][1] | s_zz[25][2] | s_zz[25][3]) != 0;
         int cr_dc_nz = (s_zz[26][0] | s_zz[26][1] | s_zz[26][2] | s_zz[26][3]) != 0;
-        if (cb_dc_nz) mask |= (1u << 25);
-        if (cr_dc_nz) mask |= (1u << 26);
-
-        uint8_t cbp_luma = i4_won
-            ? (uint8_t)(((mask & 0x000Fu) ? 1 : 0) | ((mask & 0x00F0u) ? 2 : 0) |
-                        ((mask & 0x0F00u) ? 4 : 0) | ((mask & 0xF000u) ? 8 : 0))
-            : ((mask & 0xFFFFu) ? 15 : 0);
-        int any_c_ac = (mask & 0x00FF0000u) != 0;
+        uint32_t c_mask = (ballot24 & 0x00FF0000u) | (cb_dc_nz ? (1u << 25) : 0u) | (cr_dc_nz ? (1u << 26) : 0u);
+        int any_c_ac = (ballot24 & 0x00FF0000u) != 0;
         int any_c_dc = cb_dc_nz || cr_dc_nz;
         uint8_t cbp_chroma = any_c_ac ? 2 : (any_c_dc ? 1 : 0);
 
+        uint32_t mask, num_slots;
+        uint8_t cbp_luma;
+        if (ALLOW_I8 && i8_won) {
+            uint32_t luma8 = s_i8_mask & 0x0Fu;
+            cbp_luma = (uint8_t)luma8;
+            mask = luma8 | c_mask;
+            meta[mb_idx].luma_nz_mask = (uint16_t)(((luma8 & 1u) ? 0x000Fu : 0u) | ((luma8 & 2u) ? 0x00F0u : 0u) |
+                                                   ((luma8 & 4u) ? 0x0F00u : 0u) | ((luma8 & 8u) ? 0xF000u : 0u));
+            meta[mb_idx].transform_8x8 = 1;
+            num_slots = 4u * (uint32_t)__popc(luma8) + (uint32_t)__popc(c_mask);
+        } else {
+            mask = (ballot24 & 0x0000FFFFu) | c_mask;
+            int y_dc_nz = 0;
+            if (!i4_won) {
+                for (int k = 0; k < 16; k++) if (s_zz[24][k] != 0) y_dc_nz = 1;
+                if (y_dc_nz) mask |= (1u << 24);
+            }
+            cbp_luma = i4_won
+                ? (uint8_t)(((mask & 0x000Fu) ? 1 : 0) | ((mask & 0x00F0u) ? 2 : 0) |
+                            ((mask & 0x0F00u) ? 4 : 0) | ((mask & 0xF000u) ? 8 : 0))
+                : ((mask & 0xFFFFu) ? 15 : 0);
+            meta[mb_idx].luma_nz_mask = (uint16_t)(mask & 0xFFFFu);
+            meta[mb_idx].transform_8x8 = 0;
+            num_slots = (uint32_t)__popc(mask);
+        }
+
         meta[mb_idx].mvx = 0;
         meta[mb_idx].mvy = 0;
-        meta[mb_idx].is_intra = i4_won ? 2 : 1;
-        meta[mb_idx].mb_mode = i4_won ? 0 : s_ymode;
+        meta[mb_idx].is_intra = keep_nxn ? 2 : 1;
+        meta[mb_idx].mb_mode = keep_nxn ? 0 : s_ymode;
         meta[mb_idx].qp = (uint8_t)qp;
         meta[mb_idx].chroma_mode = s_cmode;
         meta[mb_idx].cbp_luma = cbp_luma;
         meta[mb_idx].cbp_chroma = cbp_chroma;
-        meta[mb_idx].luma_nz_mask = (uint16_t)(mask & 0xFFFFu);
         meta[mb_idx].block_mask = mask;
 
-        uint32_t num_slots = (uint32_t)__popc(mask);
         uint32_t off = num_slots > 0 ? atomicAdd(nz_count, num_slots) : 0;
         meta[mb_idx].coeff_offset = off;
         s_nz_mask = mask;
@@ -2864,24 +3397,28 @@ __device__ __forceinline__ void intra_mb_step(
 
     uint32_t mask = s_nz_mask;
     if (mask != 0) {
-        static const uint8_t c_order_i[27] = {
-            1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
-            19,20,21,22, 23,24,25,26, 0,17,18
-        };
-        if (tid < 27 && ((mask >> tid) & 1u)) {
-            int my_ord = c_order_i[tid];
-            int rank = 0;
-            for (int blk = 0; blk < 27; blk++) {
-                if (((mask >> blk) & 1u) && c_order_i[blk] < my_ord) rank++;
+        if (ALLOW_I8 && i8_won) {
+            pack_8x8_nz_blocks(nz_blocks, s_coeff_off, mask, s_i8_zz, s_zz, tid);
+        } else {
+            static const uint8_t c_order_i[27] = {
+                1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+                19,20,21,22, 23,24,25,26, 0,17,18
+            };
+            if (tid < 27 && ((mask >> tid) & 1u)) {
+                int my_ord = c_order_i[tid];
+                int rank = 0;
+                for (int blk = 0; blk < 27; blk++) {
+                    if (((mask >> blk) & 1u) && c_order_i[blk] < my_ord) rank++;
+                }
+                uint32_t dst_idx = (s_coeff_off + (uint32_t)rank) * 16u;
+                #pragma unroll
+                for (int k = 0; k < 16; k++) nz_blocks[dst_idx + k] = s_zz[tid][k];
             }
-            uint32_t dst_idx = (s_coeff_off + (uint32_t)rank) * 16u;
-            #pragma unroll
-            for (int k = 0; k < 16; k++) nz_blocks[dst_idx + k] = s_zz[tid][k];
         }
     }
 }
 
-template<int ALLOW_I4>
+template<int ALLOW_I4, int ALLOW_I8, int CHECK_MARKED>
 __device__ __forceinline__ void intra_mb_diag_launch(
     const uint8_t * __restrict__ src_y,
     const uint8_t * __restrict__ src_uv,
@@ -2895,7 +3432,7 @@ __device__ __forceinline__ void intra_mb_diag_launch(
 ) {
     int k_idx = blockIdx.x;
     int mb_x, mb_y;
-    if (ALLOW_I4) {
+    if (ALLOW_I4 || ALLOW_I8) {
         int y_min = wave_idx - (mb_w - 1);
         int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
         mb_y = min_my + k_idx;
@@ -2909,11 +3446,11 @@ __device__ __forceinline__ void intra_mb_diag_launch(
         }
     }
     if (mb_x < 0 || mb_x >= mb_w || mb_y < 0 || mb_y >= mb_h) return;
-    if (!ALLOW_I4 && !meta[mb_y * mb_w + mb_x].is_intra) return;
-    intra_mb_step<ALLOW_I4, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, mb_x, mb_y, d_qp);
+    if (CHECK_MARKED && !meta[mb_y * mb_w + mb_x].is_intra) return;
+    intra_mb_step<ALLOW_I4, ALLOW_I8, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, mb_x, mb_y, d_qp);
 }
 
-template<int ALLOW_I4, int CHECK_MARKED>
+template<int ALLOW_I4, int ALLOW_I8, int CHECK_MARKED>
 __device__ __forceinline__ void intra_mb_persistent_loop(
     const uint8_t * __restrict__ src_y,
     const uint8_t * __restrict__ src_uv,
@@ -2942,12 +3479,12 @@ __device__ __forceinline__ void intra_mb_persistent_loop(
             }
             if (mb_y > 0) {
                 if (tid == 0) {
-                    int need = (ALLOW_I4 && (mb_x + 1 < mb_w)) ? (mb_x + 2) : (mb_x + 1);
+                    int need = ((ALLOW_I4 || ALLOW_I8) && (mb_x + 1 < mb_w)) ? (mb_x + 2) : (mb_x + 1);
                     while ((int)atomicAdd(&row_prog[mb_y - 1], 0u) < need) {}
                 }
                 __syncthreads();
             }
-            intra_mb_step<ALLOW_I4, 1>(
+            intra_mb_step<ALLOW_I4, ALLOW_I8, 1>(
                 src_y, src_uv, recon_y, recon_u, recon_v,
                 meta, nz_blocks, nz_count, w, h, mb_w, mb_h, mb_x, mb_y, d_qp
             );
@@ -2974,7 +3511,35 @@ extern "C" __global__ void k_iframe_diag(
     uint32_t * __restrict__ nz_count,
     int w, int h, int mb_w, int mb_h, int step, const uint32_t * __restrict__ d_qp
 ) {
-    intra_mb_diag_launch<1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, step, d_qp);
+    intra_mb_diag_launch<1, 0, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, step, d_qp);
+}
+
+extern "C" __global__ void k_iframe_high_diag(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, int step, const uint32_t * __restrict__ d_qp
+) {
+    intra_mb_diag_launch<1, 1, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, step, d_qp);
+}
+
+extern "C" __global__ void k_iframe_high_fast_diag(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, int step, const uint32_t * __restrict__ d_qp
+) {
+    intra_mb_diag_launch<0, 1, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, step, d_qp);
 }
 
 extern "C" __global__ void k_p_intra_diag(
@@ -2988,7 +3553,21 @@ extern "C" __global__ void k_p_intra_diag(
     uint32_t * __restrict__ nz_count,
     int w, int h, int mb_w, int mb_h, int diag, const uint32_t * __restrict__ d_qp
 ) {
-    intra_mb_diag_launch<0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, diag, d_qp);
+    intra_mb_diag_launch<0, 0, 1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, diag, d_qp);
+}
+
+extern "C" __global__ void k_p_intra_high_diag(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, int step, const uint32_t * __restrict__ d_qp
+) {
+    intra_mb_diag_launch<0, 1, 1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, step, d_qp);
 }
 
 extern "C" __global__ void k_iframe_persistent(
@@ -3003,7 +3582,37 @@ extern "C" __global__ void k_iframe_persistent(
     int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
     uint32_t * __restrict__ wave_state
 ) {
-    intra_mb_persistent_loop<1, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
+    intra_mb_persistent_loop<1, 0, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
+}
+
+extern "C" __global__ void k_iframe_high_persistent(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
+    uint32_t * __restrict__ wave_state
+) {
+    intra_mb_persistent_loop<1, 1, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
+}
+
+extern "C" __global__ void k_iframe_high_fast_persistent(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
+    uint32_t * __restrict__ wave_state
+) {
+    intra_mb_persistent_loop<0, 1, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
 }
 
 extern "C" __global__ void k_iframe_i16_persistent(
@@ -3018,7 +3627,7 @@ extern "C" __global__ void k_iframe_i16_persistent(
     int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
     uint32_t * __restrict__ wave_state
 ) {
-    intra_mb_persistent_loop<0, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
+    intra_mb_persistent_loop<0, 0, 0>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
 }
 
 extern "C" __global__ void k_p_intra_persistent(
@@ -3033,7 +3642,22 @@ extern "C" __global__ void k_p_intra_persistent(
     int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
     uint32_t * __restrict__ wave_state
 ) {
-    intra_mb_persistent_loop<0, 1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
+    intra_mb_persistent_loop<0, 0, 1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
+}
+
+extern "C" __global__ void k_p_intra_high_persistent(
+    const uint8_t * __restrict__ src_y,
+    const uint8_t * __restrict__ src_uv,
+    uint8_t * __restrict__ recon_y,
+    uint8_t * __restrict__ recon_u,
+    uint8_t * __restrict__ recon_v,
+    Cu264EncMbMeta * __restrict__ meta,
+    int16_t * __restrict__ nz_blocks,
+    uint32_t * __restrict__ nz_count,
+    int w, int h, int mb_w, int mb_h, const uint32_t * __restrict__ d_qp,
+    uint32_t * __restrict__ wave_state
+) {
+    intra_mb_persistent_loop<0, 1, 1>(src_y, src_uv, recon_y, recon_u, recon_v, meta, nz_blocks, nz_count, w, h, mb_w, mb_h, d_qp, wave_state);
 }
 
 /* ── Shared ITU-T H.264 Section 8.7 In-Loop Deblocking Core ── */
@@ -3215,6 +3839,7 @@ __device__ __forceinline__ void deblock_enc_mb_step(
     for (int ex4 = 0; ex4 < 4; ex4++) {
         if (ex4 == 0 && mb_x == 0) continue;
         int is_mb_edge = (ex4 == 0);
+        if ((ex4 & 1) && mq.transform_8x8) continue;
         int mb_p = is_mb_edge ? (mb_q - 1) : mb_q;
         enc_edge_qp_params(is_mb_edge ? (int)eff_qp[mb_p] : qp_q, qp_q, &idxA, &alpha, &beta, &qpc, &calpha, &cbeta);
         do_luma = (alpha > 0 && beta > 0);
@@ -3259,6 +3884,7 @@ __device__ __forceinline__ void deblock_enc_mb_step(
     for (int ey4 = 0; ey4 < 4; ey4++) {
         if (ey4 == 0 && mb_y == 0) continue;
         int is_mb_edge = (ey4 == 0);
+        if ((ey4 & 1) && mq.transform_8x8) continue;
         int mb_p = is_mb_edge ? (mb_q - mb_w) : mb_q;
         enc_edge_qp_params(is_mb_edge ? (int)eff_qp[mb_p] : qp_q, qp_q, &idxA, &alpha, &beta, &qpc, &calpha, &cbeta);
         do_luma = (alpha > 0 && beta > 0);
@@ -3922,99 +4548,11 @@ __device__ void pred_intra8x8_block(
         TL = (int)rec_y[(gy - 1) * w + (gx - 1)];
     }
 
-    int TLF = TL;
-    if (have_tl) {
-        if (have_t && have_l) TLF = (L[0] + 2 * TL + T[0] + 2) >> 2;
-        else if (have_t)      TLF = (3 * TL + T[0] + 2) >> 2;
-        else if (have_l)      TLF = (L[0] + 3 * TL + 2) >> 2;
-    }
-    int TF[16], LF[8];
-    if (have_t) {
-        TF[0] = have_tl ? ((TL + 2 * T[0] + T[1] + 2) >> 2) : ((3 * T[0] + T[1] + 2) >> 2);
-        for (int i = 1; i < 15; i++) TF[i] = (T[i - 1] + 2 * T[i] + T[i + 1] + 2) >> 2;
-        TF[15] = (T[14] + 3 * T[15] + 2) >> 2;
-    } else {
-        for (int i = 0; i < 16; i++) TF[i] = 128;
-    }
-    if (have_l) {
-        LF[0] = have_tl ? ((TL + 2 * L[0] + L[1] + 2) >> 2) : ((3 * L[0] + L[1] + 2) >> 2);
-        for (int i = 1; i < 7; i++) LF[i] = (L[i - 1] + 2 * L[i] + L[i + 1] + 2) >> 2;
-        LF[7] = (L[6] + 3 * L[7] + 2) >> 2;
-    } else {
-        for (int i = 0; i < 8; i++) LF[i] = 128;
-    }
-
-    int d8[17] = {
-        LF[7], LF[6], LF[5], LF[4], LF[3], LF[2], LF[1], LF[0], TLF,
-        TF[0], TF[1], TF[2], TF[3], TF[4], TF[5], TF[6], TF[7]
-    };
-
+    uint8_t TF[16], LF[8], d8[17];
+    intra8_filter_borders(T, L, TL, have_l, have_t, have_tl, TF, LF, d8);
     for (int y = 0; y < 8; y++) {
         for (int x = 0; x < 8; x++) {
-            int val = 128;
-            if (mode == 0) {
-                val = TF[x];
-            } else if (mode == 1) {
-                val = LF[y];
-            } else if (mode == 2) {
-                if (have_t && have_l) {
-                    int s = 0;
-                    for (int i = 0; i < 8; i++) s += TF[i] + LF[i];
-                    val = (s + 8) >> 4;
-                } else if (have_t) {
-                    int s = 0;
-                    for (int i = 0; i < 8; i++) s += TF[i];
-                    val = (s + 4) >> 3;
-                } else if (have_l) {
-                    int s = 0;
-                    for (int i = 0; i < 8; i++) s += LF[i];
-                    val = (s + 4) >> 3;
-                } else {
-                    val = 128;
-                }
-            } else if (mode == 3) {
-                if (x == 7 && y == 7) val = (TF[14] + 3 * TF[15] + 2) >> 2;
-                else {
-                    int s = x + y;
-                    val = (TF[s] + 2 * TF[s + 1] + TF[s + 2] + 2) >> 2;
-                }
-            } else if (mode == 4) {
-                int idx = 8 + x - y;
-                val = (d8[idx - 1] + 2 * d8[idx] + d8[idx + 1] + 2) >> 2;
-            } else if (mode == 5) {
-                int zVR = 2 * x - y;
-                if (zVR >= 0 && (zVR & 1) == 0) {
-                    int k = 8 + (zVR >> 1);
-                    val = (d8[k] + d8[k + 1] + 1) >> 1;
-                } else if (zVR > 0) {
-                    int k = 9 + (zVR >> 1);
-                    val = (d8[k - 1] + 2 * d8[k] + d8[k + 1] + 2) >> 2;
-                } else {
-                    val = (d8[8 + zVR] + 2 * d8[8 + zVR + 1] + d8[8 + zVR + 2] + 2) >> 2;
-                }
-            } else if (mode == 6) {
-                int zHD = 2 * y - x;
-                if (zHD >= 0 && (zHD & 1) == 0) {
-                    int k = 8 - (zHD >> 1);
-                    val = (d8[k] + d8[k - 1] + 1) >> 1;
-                } else if (zHD > 0) {
-                    int k = 7 - (zHD >> 1);
-                    val = (d8[k + 1] + 2 * d8[k] + d8[k - 1] + 2) >> 2;
-                } else {
-                    val = (d8[7 - zHD - 1] + 2 * d8[7 - zHD] + d8[7 - zHD + 1] + 2) >> 2;
-                }
-            } else if (mode == 7) {
-                int k = x + (y >> 1);
-                if ((y & 1) == 0) val = (TF[k] + TF[k + 1] + 1) >> 1;
-                else val = (TF[k] + 2 * TF[k + 1] + TF[k + 2] + 2) >> 2;
-            } else if (mode == 8) {
-                int zHU = x + 2 * y;
-                if (zHU > 13) val = LF[7];
-                else if (zHU == 13) val = (LF[6] + 3 * LF[7] + 2) >> 2;
-                else if ((zHU & 1) == 0) val = (LF[zHU >> 1] + LF[(zHU >> 1) + 1] + 1) >> 1;
-                else val = (LF[zHU >> 1] + 2 * LF[(zHU >> 1) + 1] + LF[(zHU >> 1) + 2] + 2) >> 2;
-            }
-            pred_out[y * 8 + x] = val;
+            pred_out[y * 8 + x] = intra8_pred_sample(mode, x, y, TF, LF, d8, have_t, have_l);
         }
     }
 }

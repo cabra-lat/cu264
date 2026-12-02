@@ -174,7 +174,7 @@ def _as_uint8_plane(arr: Any, height: int, width: int, explicit_stride: int | No
 
 
 class Encoder:
-    """cu264 CUDA compute H.264 encoder (Constrained Baseline or Main Profile)."""
+    """cu264 CUDA compute H.264 encoder (Constrained Baseline, Main, or Constrained High Profile)."""
 
     def __init__(
         self,

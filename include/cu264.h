@@ -66,7 +66,8 @@ typedef enum {
 
 typedef enum {
     CU264_PROFILE_BASELINE = 0, /* H.264 Constrained Baseline (profile_idc=66, CAVLC) */
-    CU264_PROFILE_MAIN     = 1  /* H.264 Main Profile (profile_idc=77, CABAC) */
+    CU264_PROFILE_MAIN     = 1, /* H.264 Main Profile (profile_idc=77, CABAC) */
+    CU264_PROFILE_HIGH     = 2  /* H.264 Constrained High Profile (profile_idc=100, 8x8 + CABAC, B=0) */
 } Cu264Profile;
 
 typedef struct {
@@ -104,8 +105,8 @@ CU264_API void cu264_enc_config_default(Cu264EncConfig *cfg, int width, int heig
 CU264_API int cu264_enc_config_preset(Cu264EncConfig *cfg, const char *preset_name);
 
 /**
- * Validate/apply an H.264 profile ("baseline", "constrained_baseline", "main").
- * Returns 0 on success, -1 if unsupported.
+ * Validate/apply an H.264 profile ("baseline", "constrained_baseline", "main", "high",
+ * "constrained_high"). Returns 0 on success, -1 if unsupported.
  */
 CU264_API int cu264_enc_config_profile(Cu264EncConfig *cfg, const char *profile_name);
 
