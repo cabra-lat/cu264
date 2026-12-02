@@ -219,23 +219,31 @@ typedef struct {
     uint8_t  transform_8x8;     /* 1 = High Profile 8x8 luma transform */
     uint16_t luma_nz_mask;      /* bits 0..15 (H.264 Z-order 4x4 luma block has non-zero coeff) */
     uint8_t  intra4x4_modes[16];/* H.264 Z-order 0..15 modes (0..8) */
-    int16_t  mvx[16];           /* H.264 Z-order 0..15 quarter-pel MVs */
+    int16_t  mvx[16];           /* H.264 Z-order 0..15 List 0 quarter-pel MVs */
     int16_t  mvy[16];
-    int8_t   ref_idx[16];       /* H.264 Z-order 0..15 ref_list_l0 idx (-1 if unavailable/intra) */
-    uint8_t  ref_dpb[16];       /* H.264 Z-order 0..15 resolved DPB slot (0xFF if intra) for deblock */
+    int16_t  mvx1[16];          /* H.264 Z-order 0..15 List 1 quarter-pel MVs */
+    int16_t  mvy1[16];
+    int8_t   ref_idx[16];       /* H.264 Z-order 0..15 ref_list_l0 idx (-1 if unused/intra) */
+    int8_t   ref_idx1[16];      /* H.264 Z-order 0..15 ref_list_l1 idx (-1 if unused/intra) */
+    uint8_t  ref_dpb[16];       /* H.264 Z-order 0..15 resolved L0 DPB slot (0xFF if unused/intra) */
+    uint8_t  ref_dpb1[16];      /* H.264 Z-order 0..15 resolved L1 DPB slot (0xFF if unused/intra) */
     uint32_t block_mask;        /* transform_8x8? 0..3:Y8, 25:CbDC, 26:CrDC, 16..23:C_AC : 24,0..15,25,26,16..23 */
     uint32_t coeff_offset;      /* slot index in nz_blocks[], OR pcm_idx in pcm_buf[] for I_PCM */
-} Cu264DecMbMeta;               /* sizeof == 128 */
+} Cu264DecMbMeta;               /* sizeof == 224 */
 
 typedef struct {
     uint64_t y[16];
     uint64_t u[16];
     uint64_t v[16];
-    int16_t  luma_w[16];
-    int16_t  luma_o[16];
-    int16_t  chroma_w[16][2];
-    int16_t  chroma_o[16][2];
-    int32_t  weighted_flag;
+    uint64_t y1[16];
+    uint64_t u1[16];
+    uint64_t v1[16];
+    int16_t  luma_w[2][16];
+    int16_t  luma_o[2][16];
+    int16_t  chroma_w[2][16][2];
+    int16_t  chroma_o[2][16][2];
+    int16_t  b_w1[16][16];      /* Implicit bi-pred w1 weight (w0 = 64 - w1) for (l0, l1) pair */
+    int32_t  weighted_flag;     /* 0 = none/default, 1 = explicit P/B weights, 2 = implicit B weights */
     int32_t  luma_denom;
     int32_t  chroma_denom;
     int32_t  second_chroma_qp_off;

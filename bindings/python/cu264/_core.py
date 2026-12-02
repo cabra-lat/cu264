@@ -193,6 +193,10 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
     lib.cu264_dec_decode_au.restype = ctypes.c_int
     lib.cu264_dec_decode_au_device.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(Cu264DecDevFrame)]
     lib.cu264_dec_decode_au_device.restype = ctypes.c_int
+    lib.cu264_dec_flush.argtypes = [ctypes.c_void_p, ctypes.POINTER(Cu264DecFrame)]
+    lib.cu264_dec_flush.restype = ctypes.c_int
+    lib.cu264_dec_flush_device.argtypes = [ctypes.c_void_p, ctypes.POINTER(Cu264DecDevFrame)]
+    lib.cu264_dec_flush_device.restype = ctypes.c_int
     lib.cu264_dec_destroy.argtypes = [ctypes.c_void_p]
     lib.cu264_dec_destroy.restype = None
 

@@ -106,7 +106,7 @@ Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu2
 Stock FFmpeg builds do not dynamically load third-party codec shared objects, so `cu264` offers two clean options in [`plugins/ffmpeg/`](../plugins/ffmpeg):
 
 1. **Drop-in C Bridge (No FFmpeg rebuild required):** [`cu264_avcodec_bridge.h`](../plugins/ffmpeg/cu264_avcodec_bridge.h) & [`cu264_avcodec_bridge.c`](../plugins/ffmpeg/cu264_avcodec_bridge.c)
-   - Encodes FFmpeg `AVFrame`s (`AV_PIX_FMT_NV12`, `AV_PIX_FMT_YUV420P`, or zero-copy **`AV_PIX_FMT_CUDA`** hardware frames!) directly into `AVPacket` (`cu264_ff_encode_avframe`), and decodes `AVPacket` -> `AV_PIX_FMT_NV12` `AVFrame` (`cu264_ff_decode_avpacket`).
+   - Encodes FFmpeg `AVFrame`s (`AV_PIX_FMT_NV12`, `AV_PIX_FMT_YUV420P`, or zero-copy **`AV_PIX_FMT_CUDA`** hardware frames!) directly into `AVPacket` (`cu264_ff_encode_avframe`), and decodes `AVPacket` -> `AV_PIX_FMT_NV12` `AVFrame` (`cu264_ff_decode_avpacket` + `cu264_ff_flush_decoder` for reordered `B`-frame streams).
    - Builds with `make -C plugins/ffmpeg` using system `libavcodec` + `libavutil` (`<cuda.h>` not needed).
 2. **Custom FFmpeg Source Module (`h264_cu264`):** [`libavcodec_libcu264.c`](../plugins/ffmpeg/libavcodec_libcu264.c)
    - `FFCodec` template ready to wire into `libavcodec/allcodecs.c` when compiling a custom FFmpeg tree.

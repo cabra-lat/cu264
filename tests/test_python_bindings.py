@@ -29,18 +29,140 @@ def psnr(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def load_cuda_driver() -> ctypes.CDLL:
+    cu = None
     if sys.platform == "win32":
-        return ctypes.WinDLL("nvcuda.dll")
-    for cand in ("libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1"):
-        try:
-            cu = ctypes.CDLL(cand)
-            cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
-            cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
-            cu.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
-            return cu
-        except OSError:
-            continue
-    raise RuntimeError("libcuda.so.1 unavailable")
+        cu = ctypes.WinDLL("nvcuda.dll")
+    else:
+        for cand in ("libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1"):
+            try:
+                cu = ctypes.CDLL(cand)
+                break
+            except OSError:
+                continue
+    if cu is None:
+        raise RuntimeError("libcuda.so.1 unavailable")
+    cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+    cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
+    cu.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
+    cu.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
+    return cu
+
+
+def _split_annexb_aus(data: bytes) -> list[bytes]:
+    starts = []
+    i, n = 0, len(data)
+    while i + 2 < n:
+        if data[i : i + 3] == b"\x00\x00\x01":
+            starts.append((i, 3))
+            i += 3
+        elif i + 3 < n and data[i : i + 4] == b"\x00\x00\x00\x01":
+            starts.append((i, 4))
+            i += 4
+        else:
+            i += 1
+    aus: list[bytes] = []
+    cur_start: int | None = None
+    has_vcl = False
+    for pos, sc_len in starts:
+        nt = data[pos + sc_len] & 0x1F
+        if cur_start is None:
+            cur_start = pos
+        if nt in (1, 5):
+            if has_vcl:
+                aus.append(data[cur_start:pos])
+                cur_start = pos
+            has_vcl = True
+        elif has_vcl and nt in (6, 7, 8, 9):
+            aus.append(data[cur_start:pos])
+            cur_start = pos
+            has_vcl = False
+    if cur_start is not None and has_vcl:
+        aus.append(data[cur_start:])
+    return aus
+
+
+def test_high_profile_bframe_reorder_flush():
+    w, h, nframes = 640, 360, 24
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        raw_path = tmp / "src.yuv"
+        h264_path = tmp / "bf.h264"
+        yy, xx = np.mgrid[0:h, 0:w]
+        with open(raw_path, "wb") as f:
+            for i in range(nframes):
+                y = ((xx * 3 + yy * 2 + i * 7) & 0xFF).astype(np.uint8)
+                u = np.full((h // 2, w // 2), (96 + i * 3) & 0xFF, dtype=np.uint8)
+                v = np.full((h // 2, w // 2), (160 - i * 3) & 0xFF, dtype=np.uint8)
+                f.write(y.tobytes() + u.tobytes() + v.tobytes())
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-v", "error", "-y",
+                "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-r", "30", "-i", str(raw_path),
+                "-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "22", "-g", "12",
+                "-x264-params", "bframes=3:b-pyramid=normal:direct=auto:ref=3",
+                "-f", "h264", str(h264_path),
+            ],
+            check=True,
+        )
+        ff_raw = subprocess.check_output(
+            ["ffmpeg", "-hide_banner", "-v", "error", "-i", str(h264_path), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
+        )
+        y_sz, c_sz = w * h, (w // 2) * (h // 2)
+        fsz = y_sz + 2 * c_sz
+        ff_frames = [
+            (
+                np.frombuffer(ff_raw[i * fsz : i * fsz + y_sz], dtype=np.uint8).reshape(h, w).copy(),
+                np.frombuffer(ff_raw[i * fsz + y_sz : i * fsz + y_sz + c_sz], dtype=np.uint8).reshape(h // 2, w // 2).copy(),
+                np.frombuffer(ff_raw[i * fsz + y_sz + c_sz : (i + 1) * fsz], dtype=np.uint8).reshape(h // 2, w // 2).copy(),
+            )
+            for i in range(nframes)
+        ]
+        aus = _split_annexb_aus(h264_path.read_bytes())
+
+    # 1. Host decode_au + flush (also check flush returns None on empty/zero-reorder decoder)
+    host_frames = []
+    host_delayed = 0
+    host_flushed = 0
+    with cu264.Decoder() as dec:
+        assert dec.flush() is None
+        for au in aus:
+            fr = dec.decode_au(au)
+            if fr is None:
+                host_delayed += 1
+            else:
+                host_frames.append((fr.y.copy(), fr.u.copy(), fr.v.copy()))
+        while (fr := dec.flush()) is not None:
+            host_flushed += 1
+            host_frames.append((fr.y.copy(), fr.u.copy(), fr.v.copy()))
+    assert host_delayed > 0 and host_flushed == host_delayed and len(host_frames) == nframes
+    for i, ((fy, fu, fv), (cy, cu_, cv)) in enumerate(zip(ff_frames, host_frames)):
+        assert np.array_equal(fy, cy) and np.array_equal(fu, cu_) and np.array_equal(fv, cv), f"Host B-frame mismatch at {i}"
+
+    # 2. Zero-copy device decode_au_device + flush_device
+    cu = load_cuda_driver()
+
+    def dl_dev(df):
+        nv_y = np.empty((h, df.nv12_stride), dtype=np.uint8)
+        nv_uv = np.empty((h // 2, df.nv12_stride), dtype=np.uint8)
+        assert cu.cuMemcpyDtoH_v2(nv_y.ctypes.data, df.nv12, nv_y.nbytes) == 0
+        assert cu.cuMemcpyDtoH_v2(nv_uv.ctypes.data, df.nv12 + df.nv12_stride * h, nv_uv.nbytes) == 0
+        return (nv_y[:, :w].copy(), nv_uv[:, :w:2].copy(), nv_uv[:, 1:w:2].copy())
+
+    dev_frames = []
+    dev_flushed = 0
+    with cu264.Decoder() as dec:
+        assert dec.flush_device() is None
+        for au in aus:
+            df = dec.decode_au_device(au)
+            if df is not None:
+                dev_frames.append(dl_dev(df))
+        while (df := dec.flush_device()) is not None:
+            dev_flushed += 1
+            dev_frames.append(dl_dev(df))
+    assert dev_flushed == host_flushed and len(dev_frames) == nframes
+    for i, ((fy, fu, fv), (dy, du, dv)) in enumerate(zip(ff_frames, dev_frames)):
+        assert np.array_equal(fy, dy) and np.array_equal(fu, du) and np.array_equal(fv, dv), f"Device B-frame mismatch at {i}"
+    print(f"[PASS] Python Decoder.flush/flush_device High B-pyramid ({nframes} frames, flushed={host_flushed}) BIT-EXACT!")
 
 
 class MockCudaArray:
@@ -80,6 +202,10 @@ class MockDLPackTensor:
 
 def test_api_validation():
     assert cu264.device_count() >= 0
+    lib = cu264.get_lib()
+    assert hasattr(lib, "cu264_dec_flush") and hasattr(lib, "cu264_dec_flush_device")
+    assert callable(getattr(cu264.Decoder, "flush", None))
+    assert callable(getattr(cu264.Decoder, "flush_device", None))
     try:
         cu264.Encoder(640, 360, preset="nonexistent")
         raise AssertionError("Expected ValueError for invalid preset")
@@ -243,6 +369,7 @@ def main():
     test_nv12_and_i420_roundtrip()
     test_main_profile_cabac_roundtrip()
     test_zero_copy_gpu_cuda_array_and_dlpack()
+    test_high_profile_bframe_reorder_flush()
     print("[ALL PASS] cu264 Python bindings verified cleanly!")
 
 

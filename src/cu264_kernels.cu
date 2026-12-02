@@ -43,8 +43,12 @@ typedef struct {
     uint8_t  intra4x4_modes[16];
     int16_t  mvx[16];
     int16_t  mvy[16];
+    int16_t  mvx1[16];
+    int16_t  mvy1[16];
     int8_t   ref_idx[16];
+    int8_t   ref_idx1[16];
     uint8_t  ref_dpb[16];
+    uint8_t  ref_dpb1[16];
     uint32_t block_mask;
     uint32_t coeff_offset;
 } Cu264DecMbMeta;
@@ -53,10 +57,14 @@ typedef struct {
     uint64_t y[16];
     uint64_t u[16];
     uint64_t v[16];
-    int16_t  luma_w[16];
-    int16_t  luma_o[16];
-    int16_t  chroma_w[16][2];
-    int16_t  chroma_o[16][2];
+    uint64_t y1[16];
+    uint64_t u1[16];
+    uint64_t v1[16];
+    int16_t  luma_w[2][16];
+    int16_t  luma_o[2][16];
+    int16_t  chroma_w[2][16][2];
+    int16_t  chroma_o[2][16][2];
+    int16_t  b_w1[16][16];
     int32_t  weighted_flag;
     int32_t  luma_denom;
     int32_t  chroma_denom;
@@ -3352,6 +3360,73 @@ extern "C" __global__ void k_deblock_enc_persistent(
     }
 }
 
+/* ITU-T Sec. 8.7.2.1 unordered-reference boundary strength for P and B slices */
+__device__ __forceinline__ int dec_edge_mv_diff(
+    uint8_t r, int16_t ax, int16_t ay, int16_t bx, int16_t by
+) {
+    if (r == 0xFFu) return 0;
+    return (iabs((int)ax - (int)bx) >= 4 || iabs((int)ay - (int)by) >= 4);
+}
+
+__device__ __forceinline__ int dec_edge_bs(
+    const Cu264DecMbMeta *mp, int bz_p,
+    const Cu264DecMbMeta *mq, int bz_q,
+    int is_mb_edge
+) {
+    if (mp->mb_kind != 0 || mq->mb_kind != 0) return is_mb_edge ? 4 : 3;
+    if (((mp->luma_nz_mask >> bz_p) & 1u) || ((mq->luma_nz_mask >> bz_q) & 1u)) return 2;
+    uint8_t p0 = mp->ref_dpb[bz_p], p1 = mp->ref_dpb1[bz_p];
+    uint8_t q0 = mq->ref_dpb[bz_q], q1 = mq->ref_dpb1[bz_q];
+    int match_same = (p0 == q0 && p1 == q1) &&
+                     !dec_edge_mv_diff(p0, mp->mvx[bz_p], mp->mvy[bz_p], mq->mvx[bz_q], mq->mvy[bz_q]) &&
+                     !dec_edge_mv_diff(p1, mp->mvx1[bz_p], mp->mvy1[bz_p], mq->mvx1[bz_q], mq->mvy1[bz_q]);
+    int match_swap = (p0 == q1 && p1 == q0) &&
+                     !dec_edge_mv_diff(p0, mp->mvx[bz_p], mp->mvy[bz_p], mq->mvx1[bz_q], mq->mvy1[bz_q]) &&
+                     !dec_edge_mv_diff(p1, mp->mvx1[bz_p], mp->mvy1[bz_p], mq->mvx[bz_q], mq->mvy[bz_q]);
+    return (match_same || match_swap) ? 0 : 1;
+}
+
+__device__ __forceinline__ int dec_chroma_sample(
+    const uint8_t *ref_c, int cw, int ch, int sx, int sy, int mvx, int mvy
+) {
+    int ix, fx, iy, fy;
+    split_chroma_mv(mvx, &ix, &fx);
+    split_chroma_mv(mvy, &iy, &fy);
+    int w00 = (8 - fx) * (8 - fy), w10 = fx * (8 - fy);
+    int w01 = (8 - fx) * fy,       w11 = fx * fy;
+    int rx0 = clampi(sx + ix, 0, cw - 1), rx1 = clampi(sx + ix + 1, 0, cw - 1);
+    int ry0 = clampi(sy + iy, 0, ch - 1), ry1 = clampi(sy + iy + 1, 0, ch - 1);
+    return (
+        w00 * (int)ref_c[ry0 * cw + rx0] + w10 * (int)ref_c[ry0 * cw + rx1] +
+        w01 * (int)ref_c[ry1 * cw + rx0] + w11 * (int)ref_c[ry1 * cw + rx1] + 32
+    ) >> 6;
+}
+
+__device__ __forceinline__ int dec_bipred_combine(
+    int have0, int p0, int have1, int p1,
+    int weighted_flag, int denom,
+    int w0, int o0, int w1, int o1, int bw1
+) {
+    if (have0 && have1) {
+        if (weighted_flag == 1) {
+            return clampi(((p0 * w0 + p1 * w1 + (1 << denom)) >> (denom + 1)) + ((o0 + o1 + 1) >> 1), 0, 255);
+        }
+        if (weighted_flag == 2) {
+            int iw0 = 64 - bw1;
+            return clampi((p0 * iw0 + p1 * bw1 + 32) >> 6, 0, 255);
+        }
+        return (p0 + p1 + 1) >> 1;
+    }
+    int pv = have0 ? p0 : p1;
+    if (weighted_flag == 1) {
+        int w = have0 ? w0 : w1;
+        int o = have0 ? o0 : o1;
+        return denom ? clampi(((pv * w + (1 << (denom - 1))) >> denom) + o, 0, 255)
+                     : clampi(pv * w + o, 0, 255);
+    }
+    return pv;
+}
+
 /* Parallel 32-thread CTA per active MB for Decoder ITU-T Sec. 8.7 in-loop deblocking */
 extern "C" __global__ void k_deblock_dec_diag(
     uint8_t * __restrict__ rec_y,
@@ -3373,7 +3448,6 @@ extern "C" __global__ void k_deblock_dec_diag(
     int cw = w >> 1;
     int mb_q = mb_y * mb_w + mb_x;
     const Cu264DecMbMeta *mq = &meta[mb_q];
-    int q_intra = (mq->mb_kind != 0);
     int qp_q = (int)mq->qp;
     int blk = (tid < 16) ? (tid >> 2) : ((tid & 7) >> 1);
     int is_v = (tid >= 24) ? 1 : 0;
@@ -3387,7 +3461,6 @@ extern "C" __global__ void k_deblock_dec_diag(
         if ((ex4 & 1) && mq->transform_8x8) continue;
         int mb_p = is_mb_edge ? (mb_q - 1) : mb_q;
         const Cu264DecMbMeta *mp = &meta[mb_p];
-        int p_intra = (mp->mb_kind != 0);
         int qp_p = is_mb_edge ? (int)mp->qp : qp_q;
 
         int qp_av = (qp_p + qp_q + 1) >> 1;
@@ -3407,20 +3480,9 @@ extern "C" __global__ void k_deblock_dec_diag(
         int do_chroma = ((ex4 & 1) == 0 && calpha > 0 && cbeta > 0);
         if (!do_luma && !do_chroma) continue;
 
-        int bS = 0;
-        if (p_intra || q_intra) {
-            bS = is_mb_edge ? 4 : 3;
-        } else {
-            int bz_q = raster_to_z(ex4, blk);
-            int bz_p = raster_to_z(is_mb_edge ? 3 : (ex4 - 1), blk);
-            if (((mp->luma_nz_mask >> bz_p) & 1u) || ((mq->luma_nz_mask >> bz_q) & 1u)) {
-                bS = 2;
-            } else if (mp->ref_dpb[bz_p] != mq->ref_dpb[bz_q] ||
-                       iabs((int)mp->mvx[bz_p] - (int)mq->mvx[bz_q]) >= 4 ||
-                       iabs((int)mp->mvy[bz_p] - (int)mq->mvy[bz_q]) >= 4) {
-                bS = 1;
-            }
-        }
+        int bz_q = raster_to_z(ex4, blk);
+        int bz_p = raster_to_z(is_mb_edge ? 3 : (ex4 - 1), blk);
+        int bS = dec_edge_bs(mp, bz_p, mq, bz_q, is_mb_edge);
         if (bS > 0) {
             if (tid < 16) {
                 if (do_luma) {
@@ -3453,7 +3515,6 @@ extern "C" __global__ void k_deblock_dec_diag(
         if ((ey4 & 1) && mq->transform_8x8) continue;
         int mb_p = is_mb_edge ? (mb_q - mb_w) : mb_q;
         const Cu264DecMbMeta *mp = &meta[mb_p];
-        int p_intra = (mp->mb_kind != 0);
         int qp_p = is_mb_edge ? (int)mp->qp : qp_q;
 
         int qp_av = (qp_p + qp_q + 1) >> 1;
@@ -3473,20 +3534,9 @@ extern "C" __global__ void k_deblock_dec_diag(
         int do_chroma = ((ey4 & 1) == 0 && calpha > 0 && cbeta > 0);
         if (!do_luma && !do_chroma) continue;
 
-        int bS = 0;
-        if (p_intra || q_intra) {
-            bS = is_mb_edge ? 4 : 3;
-        } else {
-            int bz_q = raster_to_z(blk, ey4);
-            int bz_p = raster_to_z(blk, is_mb_edge ? 3 : (ey4 - 1));
-            if (((mp->luma_nz_mask >> bz_p) & 1u) || ((mq->luma_nz_mask >> bz_q) & 1u)) {
-                bS = 2;
-            } else if (mp->ref_dpb[bz_p] != mq->ref_dpb[bz_q] ||
-                       iabs((int)mp->mvx[bz_p] - (int)mq->mvx[bz_q]) >= 4 ||
-                       iabs((int)mp->mvy[bz_p] - (int)mq->mvy[bz_q]) >= 4) {
-                bS = 1;
-            }
-        }
+        int bz_q = raster_to_z(blk, ey4);
+        int bz_p = raster_to_z(blk, is_mb_edge ? 3 : (ey4 - 1));
+        int bS = dec_edge_bs(mp, bz_p, mq, bz_q, is_mb_edge);
         if (bS > 0) {
             if (tid < 16) {
                 if (do_luma) {
@@ -3563,34 +3613,50 @@ extern "C" __global__ void k_dec_inter_mb(
         int by4 = (((tid & 2) >> 1) | ((tid & 8) >> 2));
         int gx = mb_x * 16 + bx4 * 4;
         int gy = mb_y * 16 + by4 * 4;
-        int mvx = (int)m->mvx[tid];
-        int mvy = (int)m->mvy[tid];
-        int ridx = clampi((int)m->ref_idx[tid], 0, 15);
-        const uint8_t *ref_y = (const uint8_t *)(uintptr_t)dpb->y[ridx];
+        int r0 = (int)m->ref_idx[tid];
+        int r1 = (int)m->ref_idx1[tid];
+        int have0 = (r0 >= 0 && r0 < 16);
+        int have1 = (r1 >= 0 && r1 < 16);
+
+        int mv0x = (int)m->mvx[tid],  mv0y = (int)m->mvy[tid];
+        int mv1x = (int)m->mvx1[tid], mv1y = (int)m->mvy1[tid];
+        const uint8_t *ref0_y = have0 ? (const uint8_t *)(uintptr_t)dpb->y[r0]  : NULL;
+        const uint8_t *ref1_y = have1 ? (const uint8_t *)(uintptr_t)dpb->y1[r1] : NULL;
+
+        int fast0 = have0 && ((mv0x & 3) == 0 && (mv0y & 3) == 0);
+        int fast1 = have1 && ((mv1x & 3) == 0 && (mv1y & 3) == 0);
+        int qpx0 = gx * 4 + mv0x, qpy0 = gy * 4 + mv0y;
+        int qpx1 = gx * 4 + mv1x, qpy1 = gy * 4 + mv1y;
+        int ix0 = gx + (mv0x >> 2), iy0 = gy + (mv0y >> 2);
+        int ix1 = gx + (mv1x >> 2), iy1 = gy + (mv1y >> 2);
+
+        int wf = dpb->weighted_flag;
+        int ld = dpb->luma_denom;
+        int lw0 = have0 ? (int)dpb->luma_w[0][r0] : 0;
+        int lo0 = have0 ? (int)dpb->luma_o[0][r0] : 0;
+        int lw1 = have1 ? (int)dpb->luma_w[1][r1] : 0;
+        int lo1 = have1 ? (int)dpb->luma_o[1][r1] : 0;
+        int bw1 = (have0 && have1) ? (int)dpb->b_w1[r0][r1] : 32;
 
         int pred[16];
-        int qpx0 = gx * 4 + mvx;
-        int qpy0 = gy * 4 + mvy;
-        int fast_int = ((mvx & 3) == 0 && (mvy & 3) == 0);
-        int ix0 = gx + (mvx >> 2);
-        int iy0 = gy + (mvy >> 2);
-        int w_on = dpb->weighted_flag;
-        int lw = w_on ? (int)dpb->luma_w[ridx] : 1;
-        int lo = w_on ? (int)dpb->luma_o[ridx] : 0;
-        int ld = w_on ? dpb->luma_denom : 0;
-        int lround = ld ? (1 << (ld - 1)) : 0;
         #pragma unroll
         for (int r = 0; r < 4; r++) {
             #pragma unroll
             for (int c = 0; c < 4; c++) {
-                int pv = fast_int
-                    ? (int)ref_y[clampi(iy0 + r, 0, h - 1) * w + clampi(ix0 + c, 0, w - 1)]
-                    : mc_luma_qpel_sample(ref_y, w, h, qpx0 + c * 4, qpy0 + r * 4);
-                if (w_on) {
-                    pv = ld ? clampi(((pv * lw + lround) >> ld) + lo, 0, 255)
-                            : clampi(pv * lw + lo, 0, 255);
+                int pv0 = 0, pv1 = 0;
+                if (have0) {
+                    pv0 = fast0
+                        ? (int)ref0_y[clampi(iy0 + r, 0, h - 1) * w + clampi(ix0 + c, 0, w - 1)]
+                        : mc_luma_qpel_sample(ref0_y, w, h, qpx0 + c * 4, qpy0 + r * 4);
                 }
-                pred[r * 4 + c] = pv;
+                if (have1) {
+                    pv1 = fast1
+                        ? (int)ref1_y[clampi(iy1 + r, 0, h - 1) * w + clampi(ix1 + c, 0, w - 1)]
+                        : mc_luma_qpel_sample(ref1_y, w, h, qpx1 + c * 4, qpy1 + r * 4);
+                }
+                pred[r * 4 + c] = dec_bipred_combine(
+                    have0, pv0, have1, pv1, wf, ld, lw0, lo0, lw1, lo1, bw1
+                );
             }
         }
 
@@ -3689,27 +3755,28 @@ extern "C" __global__ void k_dec_inter_mb(
                 int sx = cgx + c;
                 int lbx4 = bx2 + (c >> 1);
                 int lb = raster_to_z(lbx4, lby4);
-                int ridx = clampi((int)m->ref_idx[lb], 0, 15);
-                const uint8_t *ref_c = (const uint8_t *)(uintptr_t)(is_cr ? dpb->v[ridx] : dpb->u[ridx]);
-                int ix, fx, iy, fy;
-                split_chroma_mv((int)m->mvx[lb], &ix, &fx);
-                split_chroma_mv((int)m->mvy[lb], &iy, &fy);
-                int w00 = (8 - fx) * (8 - fy), w10 = fx * (8 - fy);
-                int w01 = (8 - fx) * fy,       w11 = fx * fy;
-                int rx0 = clampi(sx + ix, 0, cw - 1), rx1 = clampi(sx + ix + 1, 0, cw - 1);
-                int ry0 = clampi(sy + iy, 0, ch - 1), ry1 = clampi(sy + iy + 1, 0, ch - 1);
-                int pv = (
-                    w00 * (int)ref_c[ry0 * cw + rx0] + w10 * (int)ref_c[ry0 * cw + rx1] +
-                    w01 * (int)ref_c[ry1 * cw + rx0] + w11 * (int)ref_c[ry1 * cw + rx1] + 32
-                ) >> 6;
-                if (dpb->weighted_flag) {
-                    int cwv = (int)dpb->chroma_w[ridx][is_cr];
-                    int cov = (int)dpb->chroma_o[ridx][is_cr];
-                    int cd = dpb->chroma_denom;
-                    pv = cd ? clampi(((pv * cwv + (1 << (cd - 1))) >> cd) + cov, 0, 255)
-                            : clampi(pv * cwv + cov, 0, 255);
+                int r0 = (int)m->ref_idx[lb];
+                int r1 = (int)m->ref_idx1[lb];
+                int have0 = (r0 >= 0 && r0 < 16);
+                int have1 = (r1 >= 0 && r1 < 16);
+                int pv0 = 0, pv1 = 0;
+                if (have0) {
+                    const uint8_t *ref0_c = (const uint8_t *)(uintptr_t)(is_cr ? dpb->v[r0] : dpb->u[r0]);
+                    pv0 = dec_chroma_sample(ref0_c, cw, ch, sx, sy, (int)m->mvx[lb], (int)m->mvy[lb]);
                 }
-                pred[r * 4 + c] = pv;
+                if (have1) {
+                    const uint8_t *ref1_c = (const uint8_t *)(uintptr_t)(is_cr ? dpb->v1[r1] : dpb->u1[r1]);
+                    pv1 = dec_chroma_sample(ref1_c, cw, ch, sx, sy, (int)m->mvx1[lb], (int)m->mvy1[lb]);
+                }
+                pred[r * 4 + c] = dec_bipred_combine(
+                    have0, pv0, have1, pv1,
+                    dpb->weighted_flag, dpb->chroma_denom,
+                    have0 ? (int)dpb->chroma_w[0][r0][is_cr] : 0,
+                    have0 ? (int)dpb->chroma_o[0][r0][is_cr] : 0,
+                    have1 ? (int)dpb->chroma_w[1][r1][is_cr] : 0,
+                    have1 ? (int)dpb->chroma_o[1][r1][is_cr] : 0,
+                    (have0 && have1) ? (int)dpb->b_w1[r0][r1] : 32
+                );
             }
         }
         int dc_val = s_c_dc[is_cr * 4 + b];

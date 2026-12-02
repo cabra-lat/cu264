@@ -43,6 +43,10 @@ with cu264.Encoder(w, h, fps=60, bitrate_kbps=4500, preset="superfast", profile=
     if frame is not None:
         # frame.y (H, W), frame.u (H/2, W/2), frame.v (H/2, W/2), frame.nv12 (H*3/2, W)
         assert frame.y.shape == (h, w)
+
+    # For streams with B-frame POC reordering, drain buffered tail frames at EOS:
+    while (tail := dec.flush()) is not None:
+        assert tail.y.shape == (h, w)
 ```
 
 Planar YUV420p (`I420`) is supported directly via `enc.encode_yuv420p(y, u, v)`.
@@ -80,6 +84,10 @@ with cu264.Decoder() as dec, cu264.Encoder(1280, 720, fps=60, preset="ultrafast"
         # Option B: expose as __cuda_array_interface__ planes for CuPy / Numba
         y_ca, uv_ca = dev_frame.nv12_cuda_array()
         out_au, stats = enc.encode_device((y_ca, uv_ca), pix_fmt="nv12")
+
+    # Drain any buffered reordered GPU frames at EOS:
+    while (tail_dev := dec.flush_device()) is not None:
+        out_au, stats = enc.encode_device(tail_dev)
 ```
 
 ---

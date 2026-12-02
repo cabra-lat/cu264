@@ -210,19 +210,19 @@ typedef struct {
     double gpu_ms;
 } Cu264DecDevFrame;
 
-/** Create a CUDA H.264 Constrained Baseline decoder context on a specific GPU (-1 = auto). */
+/** Create a CUDA H.264 decoder context (I/P/B slices; Baseline, Main, High up to 8x8) on a GPU (-1 = auto). */
 CU264_API void *cu264_dec_create_device(int device_id);
 
-/** Create a CUDA H.264 Constrained Baseline decoder context. Returns NULL on failure. */
+/** Create a CUDA H.264 decoder context. Returns NULL on failure. */
 CU264_API void *cu264_dec_create(void);
 
 /**
- * Decode one Annex-B Access Unit (may contain SPS, PPS, SEI, and one IDR or P slice).
+ * Decode one Annex-B Access Unit (may contain SPS, PPS, SEI, and one IDR, P, or B slice).
  * Returns:
- *   1 if a reconstructed picture was produced into `*out_frame`,
- *   0 if the input contained only parameter sets / non-VCL NALs (no frame output yet),
+ *   1 if a reconstructed picture was produced in display order into `*out_frame`,
+ *   0 if the input contained only parameter sets / non-VCL NALs or is buffering for B-frame reordering,
  *  <0 on parse/CUDA error.
- * Plane pointers in `*out_frame` stay valid until the next decode or `cu264_dec_destroy`.
+ * Plane pointers in `*out_frame` stay valid until the next decode, flush, or `cu264_dec_destroy`.
  */
 CU264_API int cu264_dec_decode_au(
     void *dec,
@@ -233,12 +233,30 @@ CU264_API int cu264_dec_decode_au(
 
 /**
  * Zero-copy decode keeping reconstructed Y/U/V and tight NV12 strictly on GPU (zero D2H copies).
- * Returned CUdeviceptr values remain valid until the next decode or `cu264_dec_destroy` call.
+ * Returned CUdeviceptr values remain valid until the next decode, flush, or `cu264_dec_destroy` call.
  */
 CU264_API int cu264_dec_decode_au_device(
     void *dec,
     const uint8_t *annexb,
     int size,
+    Cu264DecDevFrame *out_frame
+);
+
+/**
+ * Flush one delayed/reordered picture from the decoder DPB in display order into host memory.
+ * Call repeatedly at end-of-stream until it returns 0. Returns 1 on frame, 0 when empty, <0 on error.
+ */
+CU264_API int cu264_dec_flush(
+    void *dec,
+    Cu264DecFrame *out_frame
+);
+
+/**
+ * Flush one delayed/reordered picture from the decoder DPB in display order keeping planes on GPU.
+ * Call repeatedly at end-of-stream until it returns 0. Returns 1 on frame, 0 when empty, <0 on error.
+ */
+CU264_API int cu264_dec_flush_device(
+    void *dec,
     Cu264DecDevFrame *out_frame
 );
 

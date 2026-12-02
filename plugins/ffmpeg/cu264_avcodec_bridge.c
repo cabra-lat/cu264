@@ -94,6 +94,36 @@ int cu264_ff_encode_avframe(
     return 0;
 }
 
+static int copy_decf_to_avframe(const Cu264DecFrame *decf, AVFrame *frame, int64_t pts, Cu264DecFrame *out_meta) {
+    if (frame->buf[0] && (frame->width != decf->width || frame->height != decf->height || frame->format != AV_PIX_FMT_NV12)) {
+        av_frame_unref(frame);
+    }
+    if (!frame->buf[0]) {
+        frame->format = AV_PIX_FMT_NV12;
+        frame->width = decf->width;
+        frame->height = decf->height;
+        int grc = av_frame_get_buffer(frame, 0);
+        if (grc < 0) return grc;
+    } else if (av_frame_make_writable(frame) < 0) {
+        return AVERROR(ENOMEM);
+    }
+
+    int w = decf->width, h = decf->height, ch = h / 2;
+    for (int r = 0; r < h; r++) {
+        memcpy(frame->data[0] + (size_t)r * frame->linesize[0], decf->nv12 + (size_t)r * w, (size_t)w);
+    }
+    const uint8_t *src_uv = decf->nv12 + (size_t)w * h;
+    for (int r = 0; r < ch; r++) {
+        memcpy(frame->data[1] + (size_t)r * frame->linesize[1], src_uv + (size_t)r * w, (size_t)w);
+    }
+    frame->pts = pts;
+    if (decf->is_idr) frame->flags |= AV_FRAME_FLAG_KEY;
+    else frame->flags &= ~AV_FRAME_FLAG_KEY;
+
+    if (out_meta) *out_meta = *decf;
+    return 1;
+}
+
 int cu264_ff_decode_avpacket(
     void *dec,
     const AVPacket *pkt,
@@ -106,32 +136,18 @@ int cu264_ff_decode_avpacket(
     int rc = cu264_dec_decode_au(dec, pkt->data, pkt->size, &decf);
     if (rc < 0) return AVERROR_INVALIDDATA;
     if (rc == 0) return 0;
+    return copy_decf_to_avframe(&decf, frame, pkt->pts, out_meta);
+}
 
-    if (frame->buf[0] && (frame->width != decf.width || frame->height != decf.height || frame->format != AV_PIX_FMT_NV12)) {
-        av_frame_unref(frame);
-    }
-    if (!frame->buf[0]) {
-        frame->format = AV_PIX_FMT_NV12;
-        frame->width = decf.width;
-        frame->height = decf.height;
-        int grc = av_frame_get_buffer(frame, 0);
-        if (grc < 0) return grc;
-    } else if (av_frame_make_writable(frame) < 0) {
-        return AVERROR(ENOMEM);
-    }
-
-    int w = decf.width, h = decf.height, ch = h / 2;
-    for (int r = 0; r < h; r++) {
-        memcpy(frame->data[0] + (size_t)r * frame->linesize[0], decf.nv12 + (size_t)r * w, (size_t)w);
-    }
-    const uint8_t *src_uv = decf.nv12 + (size_t)w * h;
-    for (int r = 0; r < ch; r++) {
-        memcpy(frame->data[1] + (size_t)r * frame->linesize[1], src_uv + (size_t)r * w, (size_t)w);
-    }
-    frame->pts = pkt->pts;
-    if (decf.is_idr) frame->flags |= AV_FRAME_FLAG_KEY;
-    else frame->flags &= ~AV_FRAME_FLAG_KEY;
-
-    if (out_meta) *out_meta = decf;
-    return 1;
+int cu264_ff_flush_decoder(
+    void *dec,
+    AVFrame *frame,
+    Cu264DecFrame *out_meta
+) {
+    if (!dec || !frame) return AVERROR(EINVAL);
+    Cu264DecFrame decf;
+    int rc = cu264_dec_flush(dec, &decf);
+    if (rc < 0) return AVERROR_INVALIDDATA;
+    if (rc == 0) return 0;
+    return copy_decf_to_avframe(&decf, frame, AV_NOPTS_VALUE, out_meta);
 }

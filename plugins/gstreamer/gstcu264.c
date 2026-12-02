@@ -452,6 +452,70 @@ static gboolean gst_cu264_dec_set_format(GstVideoDecoder *decoder, GstVideoCodec
     return TRUE;
 }
 
+static int annexb_has_vcl(const guint8 *data, gsize size) {
+    for (gsize i = 0; i + 3 < size; i++) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            gsize off = 0;
+            if (data[i + 2] == 1) off = 3;
+            else if (i + 4 < size && data[i + 2] == 0 && data[i + 3] == 1) off = 4;
+            if (off) {
+                guint8 nt = data[i + off] & 0x1F;
+                if (nt == 1 || nt == 5) return 1;
+                i += off;
+            }
+        }
+    }
+    return 0;
+}
+
+static GstFlowReturn gst_cu264_dec_emit_oldest(
+    GstVideoDecoder *decoder, GstCu264Dec *self, const Cu264DecFrame *fr
+) {
+    if (!self->output_state || self->out_w != fr->width || self->out_h != fr->height) {
+        if (self->output_state) gst_video_codec_state_unref(self->output_state);
+        self->output_state = gst_video_decoder_set_output_state(
+            decoder, GST_VIDEO_FORMAT_NV12, (guint)fr->width, (guint)fr->height, self->input_state
+        );
+        self->out_w = fr->width;
+        self->out_h = fr->height;
+        if (!gst_video_decoder_negotiate(decoder)) {
+            return GST_FLOW_NOT_NEGOTIATED;
+        }
+    }
+
+    GstVideoCodecFrame *out_frame = gst_video_decoder_get_oldest_frame(decoder);
+    if (!out_frame) return GST_FLOW_OK;
+
+    GstFlowReturn flow = gst_video_decoder_allocate_output_frame(decoder, out_frame);
+    if (flow != GST_FLOW_OK) {
+        gst_video_decoder_drop_frame(decoder, out_frame);
+        return flow;
+    }
+
+    GstVideoFrame vf;
+    if (!gst_video_frame_map(&vf, &self->output_state->info, out_frame->output_buffer, GST_MAP_WRITE)) {
+        gst_video_decoder_drop_frame(decoder, out_frame);
+        return GST_FLOW_ERROR;
+    }
+
+    int w = fr->width, h = fr->height;
+    int ch = h / 2;
+    guint8 *dst_y = (guint8 *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0);
+    gint dst_ys = GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0);
+    for (int r = 0; r < h; r++) {
+        memcpy(dst_y + (size_t)r * dst_ys, fr->nv12 + (size_t)r * w, (size_t)w);
+    }
+    guint8 *dst_uv = (guint8 *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 1);
+    gint dst_uvs = GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 1);
+    const uint8_t *src_uv = fr->nv12 + (size_t)w * h;
+    for (int r = 0; r < ch; r++) {
+        memcpy(dst_uv + (size_t)r * dst_uvs, src_uv + (size_t)r * w, (size_t)w);
+    }
+
+    gst_video_frame_unmap(&vf);
+    return gst_video_decoder_finish_frame(decoder, out_frame);
+}
+
 static GstFlowReturn gst_cu264_dec_handle_frame(GstVideoDecoder *decoder, GstVideoCodecFrame *frame) {
     GstCu264Dec *self = (GstCu264Dec *)decoder;
     if (!self->dec) return GST_FLOW_ERROR;
@@ -462,6 +526,7 @@ static GstFlowReturn gst_cu264_dec_handle_frame(GstVideoDecoder *decoder, GstVid
         return GST_FLOW_ERROR;
     }
 
+    int has_vcl = annexb_has_vcl(map.data, map.size);
     Cu264DecFrame fr;
     int rc = cu264_dec_decode_au(self->dec, map.data, (int)map.size, &fr);
     gst_buffer_unmap(frame->input_buffer, &map);
@@ -472,51 +537,27 @@ static GstFlowReturn gst_cu264_dec_handle_frame(GstVideoDecoder *decoder, GstVid
         return GST_FLOW_ERROR;
     }
     if (rc == 0) {
-        gst_video_decoder_drop_frame(decoder, frame);
+        if (!has_vcl) gst_video_decoder_drop_frame(decoder, frame);
+        else gst_video_codec_frame_unref(frame);
         return GST_FLOW_OK;
     }
 
-    if (!self->output_state || self->out_w != fr.width || self->out_h != fr.height) {
-        if (self->output_state) gst_video_codec_state_unref(self->output_state);
-        self->output_state = gst_video_decoder_set_output_state(
-            decoder, GST_VIDEO_FORMAT_NV12, (guint)fr.width, (guint)fr.height, self->input_state
-        );
-        self->out_w = fr.width;
-        self->out_h = fr.height;
-        if (!gst_video_decoder_negotiate(decoder)) {
-            gst_video_decoder_drop_frame(decoder, frame);
-            return GST_FLOW_NOT_NEGOTIATED;
-        }
-    }
+    gst_video_codec_frame_unref(frame);
+    return gst_cu264_dec_emit_oldest(decoder, self, &fr);
+}
 
-    GstFlowReturn flow = gst_video_decoder_allocate_output_frame(decoder, frame);
-    if (flow != GST_FLOW_OK) {
-        gst_video_decoder_drop_frame(decoder, frame);
-        return flow;
+static GstFlowReturn gst_cu264_dec_finish(GstVideoDecoder *decoder) {
+    GstCu264Dec *self = (GstCu264Dec *)decoder;
+    if (!self->dec) return GST_FLOW_OK;
+    for (;;) {
+        Cu264DecFrame fr;
+        int rc = cu264_dec_flush(self->dec, &fr);
+        if (rc < 0) return GST_FLOW_ERROR;
+        if (rc == 0) break;
+        GstFlowReturn flow = gst_cu264_dec_emit_oldest(decoder, self, &fr);
+        if (flow != GST_FLOW_OK) return flow;
     }
-
-    GstVideoFrame vf;
-    if (!gst_video_frame_map(&vf, &self->output_state->info, frame->output_buffer, GST_MAP_WRITE)) {
-        gst_video_decoder_drop_frame(decoder, frame);
-        return GST_FLOW_ERROR;
-    }
-
-    int w = fr.width, h = fr.height;
-    int ch = h / 2;
-    guint8 *dst_y = (guint8 *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0);
-    gint dst_ys = GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0);
-    for (int r = 0; r < h; r++) {
-        memcpy(dst_y + (size_t)r * dst_ys, fr.nv12 + (size_t)r * w, (size_t)w);
-    }
-    guint8 *dst_uv = (guint8 *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 1);
-    gint dst_uvs = GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 1);
-    const uint8_t *src_uv = fr.nv12 + (size_t)w * h;
-    for (int r = 0; r < ch; r++) {
-        memcpy(dst_uv + (size_t)r * dst_uvs, src_uv + (size_t)r * w, (size_t)w);
-    }
-
-    gst_video_frame_unmap(&vf);
-    return gst_video_decoder_finish_frame(decoder, frame);
+    return GST_FLOW_OK;
 }
 
 static void gst_cu264_dec_class_init(GstCu264DecClass *klass) {
@@ -546,6 +587,7 @@ static void gst_cu264_dec_class_init(GstCu264DecClass *klass) {
     vdec_class->stop = GST_DEBUG_FUNCPTR(gst_cu264_dec_stop);
     vdec_class->set_format = GST_DEBUG_FUNCPTR(gst_cu264_dec_set_format);
     vdec_class->handle_frame = GST_DEBUG_FUNCPTR(gst_cu264_dec_handle_frame);
+    vdec_class->finish = GST_DEBUG_FUNCPTR(gst_cu264_dec_finish);
 }
 
 static void gst_cu264_dec_init(GstCu264Dec *self) {

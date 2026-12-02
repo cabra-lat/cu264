@@ -443,16 +443,8 @@ class Decoder:
             raise RuntimeError("Decoder is closed")
         return self._handle
 
-    def decode_au(self, annexb: bytes | bytearray | memoryview) -> DecFrame | None:
-        dec = self._require_open()
-        raw = bytes(annexb)
-        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
-        fr = Cu264DecFrame()
-        rc = self._lib.cu264_dec_decode_au(dec, ctypes.cast(buf, ctypes.c_void_p), len(raw), ctypes.byref(fr))
-        if rc < 0:
-            raise RuntimeError(f"cu264_dec_decode_au failed with rc={rc}")
-        if rc == 0:
-            return None
+    @staticmethod
+    def _to_dec_frame(fr: Cu264DecFrame) -> DecFrame:
         w, h = fr.width, fr.height
         cw, ch = w // 2, h // 2
         y = np.empty((h, w), dtype=np.uint8)
@@ -478,16 +470,8 @@ class Decoder:
             gpu_ms=fr.gpu_ms,
         )
 
-    def decode_au_device(self, annexb: bytes | bytearray | memoryview) -> DecDevFrame | None:
-        dec = self._require_open()
-        raw = bytes(annexb)
-        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
-        df = Cu264DecDevFrame()
-        rc = self._lib.cu264_dec_decode_au_device(dec, ctypes.cast(buf, ctypes.c_void_p), len(raw), ctypes.byref(df))
-        if rc < 0:
-            raise RuntimeError(f"cu264_dec_decode_au_device failed with rc={rc}")
-        if rc == 0:
-            return None
+    @staticmethod
+    def _to_dec_dev_frame(df: Cu264DecDevFrame) -> DecDevFrame:
         return DecDevFrame(
             y=df.y,
             u=df.u,
@@ -503,6 +487,50 @@ class Decoder:
             parse_ms=df.parse_ms,
             gpu_ms=df.gpu_ms,
         )
+
+    def decode_au(self, annexb: bytes | bytearray | memoryview) -> DecFrame | None:
+        dec = self._require_open()
+        raw = bytes(annexb)
+        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        fr = Cu264DecFrame()
+        rc = self._lib.cu264_dec_decode_au(dec, ctypes.cast(buf, ctypes.c_void_p), len(raw), ctypes.byref(fr))
+        if rc < 0:
+            raise RuntimeError(f"cu264_dec_decode_au failed with rc={rc}")
+        if rc == 0:
+            return None
+        return self._to_dec_frame(fr)
+
+    def decode_au_device(self, annexb: bytes | bytearray | memoryview) -> DecDevFrame | None:
+        dec = self._require_open()
+        raw = bytes(annexb)
+        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        df = Cu264DecDevFrame()
+        rc = self._lib.cu264_dec_decode_au_device(dec, ctypes.cast(buf, ctypes.c_void_p), len(raw), ctypes.byref(df))
+        if rc < 0:
+            raise RuntimeError(f"cu264_dec_decode_au_device failed with rc={rc}")
+        if rc == 0:
+            return None
+        return self._to_dec_dev_frame(df)
+
+    def flush(self) -> DecFrame | None:
+        dec = self._require_open()
+        fr = Cu264DecFrame()
+        rc = self._lib.cu264_dec_flush(dec, ctypes.byref(fr))
+        if rc < 0:
+            raise RuntimeError(f"cu264_dec_flush failed with rc={rc}")
+        if rc == 0:
+            return None
+        return self._to_dec_frame(fr)
+
+    def flush_device(self) -> DecDevFrame | None:
+        dec = self._require_open()
+        df = Cu264DecDevFrame()
+        rc = self._lib.cu264_dec_flush_device(dec, ctypes.byref(df))
+        if rc < 0:
+            raise RuntimeError(f"cu264_dec_flush_device failed with rc={rc}")
+        if rc == 0:
+            return None
+        return self._to_dec_dev_frame(df)
 
 
 __all__ = [

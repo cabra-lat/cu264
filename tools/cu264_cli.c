@@ -508,6 +508,35 @@ static int cmd_decode(int argc, char **argv) {
         pos = au_end;
     }
 
+    if (rc_status == 0) {
+        Cu264DecFrame fr;
+        for (;;) {
+            int frc = cu264_dec_flush(dec, &fr);
+            if (frc < 0) {
+                fprintf(stderr, "flush failed at frame %d\n", frames);
+                rc_status = 1;
+                break;
+            }
+            if (frc == 0) break;
+            if (as_y4m) {
+                if (!y4m_hdr_written) {
+                    fprintf(fo, "YUV4MPEG2 W%d H%d F%d:1 Ip C420\n", fr.width, fr.height, fps);
+                    y4m_hdr_written = 1;
+                }
+                fwrite("FRAME\n", 1, 6, fo);
+            }
+            if (as_nv12) {
+                fwrite(fr.nv12, 1, (size_t)fr.width * fr.height * 3u / 2u, fo);
+            } else {
+                for (int y = 0; y < fr.height; y++) fwrite(fr.y + (size_t)y * fr.y_stride, 1, (size_t)fr.width, fo);
+                for (int y = 0; y < fr.height / 2; y++) fwrite(fr.u + (size_t)y * fr.uv_stride, 1, (size_t)fr.width / 2, fo);
+                for (int y = 0; y < fr.height / 2; y++) fwrite(fr.v + (size_t)y * fr.uv_stride, 1, (size_t)fr.width / 2, fo);
+            }
+            frames++;
+            sum_gpu += fr.gpu_ms;
+        }
+    }
+
     FILE *msg_out = stdout_out ? stderr : stdout;
     if (rc_status == 0) {
         fprintf(msg_out, "Decoded %d frames: avg parse=%.2fms gpu=%.2fms (%.1f FPS)\n",

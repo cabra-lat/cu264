@@ -22,11 +22,12 @@
                                       ▼
                               CPU 64-bit SWAR CAVLC or Main CABAC Pack ──► .h264 (overlapped with GPU deblocking)
 
-  .h264 AU  ──► CPU RBSP + Slice + CAVLC/CABAC Parser ──► CUDA Compute (sm_50 PTX via Per-DPB CUDA Graphs)
-                                                      ├── k_dec_inter_mb     (Multi-ref DPB, up to 4x4 sub-MBs, Qpel MC)
-                                                      ├── k_dec_intra_diag   (Skewed wavefront I_16x16 + 9 I_4x4 modes + I_PCM)
-                                                      ├── k_deblock_dec_diag (Skewed wavefront 32T/MB ITU-T Sec. 8.7 filter)
-                                                      └── k_pack_nv12        (Host output: planar YUV420p -> cropped tight NV12)
+  .h264 AU  ──► CPU RBSP + Slice + CAVLC/CABAC Parser (I/P/B, POC 0/1/2 Reorder + Flush)
+            └──► CUDA Compute (sm_50 PTX via Per-DPB CUDA Graphs)
+                 ├── k_dec_inter_mb     (Multi-ref DPB, L0+L1 bi-pred + weights, 4x4/8x8 IDCT, Qpel MC)
+                 ├── k_dec_intra_diag   (Skewed wavefront I_16x16 + 9 I_4x4/I_8x8 modes + I_PCM)
+                 ├── k_deblock_dec_diag (Skewed wavefront 32T/MB ITU-T Sec. 8.7 filter, 4x4/8x8 edges)
+                 └── k_pack_nv12        (Host output: planar YUV420p -> cropped tight NV12)
 ```
 
 ### Persistent Row-Wavefront Kernels + Asymmetric Overlap
@@ -51,6 +52,8 @@ All conformance tests verify 0 `ffmpeg` decode errors and exact pixel equality (
 - `cu264_self_main_medium` & `cu264_self_main_superfast` (`1280×720`, 60 frames each, Main Profile `CABAC`)
 - `libx264_main_720p_refs3_deblock`, `libx264_main_640x360_crop_nodeblock`, & `libx264_main_640x360_weightp2_fade` (`profile=main`, `CABAC`, `refs=3`, `P_8x8`, explicit weighted P prediction)
 - `libx264_high_720p_8x8_jvt_weightp2` & `libx264_high_640x360_cavlc_8x8` (`profile=high`, `8×8` IDCT, filtered `I_8x8`, JVT scaling matrices, CABAC & CAVLC)
+- `libx264_main_640x360_bf3_spatial_weightb`, `libx264_high_720p_bf3_pyramid_temporal`, `libx264_high_640x360_bf3_pyramid_auto_opengop`, `libx264_high_640x360_bf3_cavlc_spatial`, & `explicit_weighted_bipred_idc1_64x16` (`B`-slices, `b-pyramid`, `open-gop`, Spatial/Temporal Direct, explicit/implicit weighted B pred, POC reordering)
+- `zero_copy_device_bframe_flush` (`cu264_dec_decode_au_device` + `cu264_dec_flush_device` bit-exact parity on reordered open-GOP `B`-pyramid frames)
 
 ---
 

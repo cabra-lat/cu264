@@ -47,12 +47,18 @@ cu264_enc_encode_yuv420p(enc, y_ptr, y_stride, u_ptr, u_stride, v_ptr, v_stride,
 cu264_enc_destroy(enc);
 ```
 
-Decoding to host memory (`Cu264DecFrame`):
+Decoding to host memory (`Cu264DecFrame`, including end-of-stream flush for reordered `B`-frame streams):
 ```c
 void *dec = cu264_dec_create_device(-1);
 Cu264DecFrame fr;
 int rc = cu264_dec_decode_au(dec, annexb_bytes, annexb_size, &fr);
 /* rc == 1: fr.y, fr.u, fr.v (cropped planar), fr.nv12 (tight WxH + WxH/2) ready */
+/* rc == 0: frame buffered for POC reordering (B-frames) */
+
+/* After feeding all AUs, drain remaining reordered frames in display order: */
+while (cu264_dec_flush(dec, &fr) == 1) {
+    /* consume trailing reordered frame */
+}
 cu264_dec_destroy(dec);
 ```
 
@@ -83,5 +89,9 @@ if (cu264_dec_decode_au_device(dec, in_au, in_size, &df) == 1) {
     const uint8_t *out_nal = NULL;
     Cu264EncStats stats;
     cu264_enc_encode_device(enc, &in, 0, &out_nal, &stats);
+}
+/* Drain trailing POC-reordered device frames at end of stream: */
+while (cu264_dec_flush_device(dec, &df) == 1) {
+    /* forward df.nv12 to cu264_enc_encode_device or downstream CUDA interop */
 }
 ```

@@ -160,8 +160,12 @@ LIB.cu264_dec_create.argtypes = []
 LIB.cu264_dec_create.restype = ctypes.c_void_p
 LIB.cu264_dec_decode_au.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(Cu264DecFrame)]
 LIB.cu264_dec_decode_au.restype = ctypes.c_int
+LIB.cu264_dec_flush.argtypes = [ctypes.c_void_p, ctypes.POINTER(Cu264DecFrame)]
+LIB.cu264_dec_flush.restype = ctypes.c_int
 LIB.cu264_dec_decode_au_device.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(Cu264DecDevFrame)]
 LIB.cu264_dec_decode_au_device.restype = ctypes.c_int
+LIB.cu264_dec_flush_device.argtypes = [ctypes.c_void_p, ctypes.POINTER(Cu264DecDevFrame)]
+LIB.cu264_dec_flush_device.restype = ctypes.c_int
 LIB.cu264_dec_destroy.argtypes = [ctypes.c_void_p]
 
 
@@ -205,7 +209,31 @@ def split_annexb_aus(data: bytes) -> list[bytes]:
     return aus
 
 
-def decode_with_cu264(h264_path: Path, expected_w: int, expected_h: int) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray]], list[tuple[np.ndarray, np.ndarray]]]:
+def _extract_dec_frame(
+    fr: Cu264DecFrame, expected_w: int, expected_h: int
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    assert fr.width == expected_w and fr.height == expected_h, (fr.width, fr.height)
+    y_addr = ctypes.cast(fr.y, ctypes.c_void_p).value
+    u_addr = ctypes.cast(fr.u, ctypes.c_void_p).value
+    v_addr = ctypes.cast(fr.v, ctypes.c_void_p).value
+    cw, ch = expected_w // 2, expected_h // 2
+    y = np.empty((expected_h, expected_w), dtype=np.uint8)
+    u = np.empty((ch, cw), dtype=np.uint8)
+    v = np.empty((ch, cw), dtype=np.uint8)
+    for r in range(expected_h):
+        y[r] = np.frombuffer(ctypes.string_at(y_addr + r * fr.y_stride, expected_w), dtype=np.uint8)
+    for r in range(ch):
+        u[r] = np.frombuffer(ctypes.string_at(u_addr + r * fr.uv_stride, cw), dtype=np.uint8)
+        v[r] = np.frombuffer(ctypes.string_at(v_addr + r * fr.uv_stride, cw), dtype=np.uint8)
+    nv12_bytes = ctypes.string_at(ctypes.cast(fr.nv12, ctypes.c_void_p).value, expected_w * expected_h * 3 // 2)
+    nv_y = np.frombuffer(nv12_bytes[:expected_w * expected_h], dtype=np.uint8).reshape(expected_h, expected_w)
+    nv_uv = np.frombuffer(nv12_bytes[expected_w * expected_h:], dtype=np.uint8).reshape(ch, cw, 2)
+    return (y, u, v), (nv_y.copy(), nv_uv.copy())
+
+
+def decode_with_cu264(
+    h264_path: Path, expected_w: int, expected_h: int, expect_zero_reorder: bool = True
+) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray]], list[tuple[np.ndarray, np.ndarray]]]:
     bs = h264_path.read_bytes()
     aus = split_annexb_aus(bs)
     dec = LIB.cu264_dec_create()
@@ -217,27 +245,24 @@ def decode_with_cu264(h264_path: Path, expected_w: int, expected_h: int) -> tupl
             buf = (ctypes.c_ubyte * len(au)).from_buffer_copy(au)
             fr = Cu264DecFrame()
             rc = LIB.cu264_dec_decode_au(dec, buf, len(au), ctypes.byref(fr))
-            assert rc == 1, f"cu264_dec_decode_au failed at AU {idx}: rc={rc}"
-            assert fr.width == expected_w and fr.height == expected_h, (fr.width, fr.height)
-            y_rows = np.ctypeslib.as_array(fr.y, shape=(expected_h * fr.y_stride,))[:].reshape(-1)
-            # Extract cleanly using pointer addresses for cropped plane pointers
-            y_addr = ctypes.cast(fr.y, ctypes.c_void_p).value
-            u_addr = ctypes.cast(fr.u, ctypes.c_void_p).value
-            v_addr = ctypes.cast(fr.v, ctypes.c_void_p).value
-            cw, ch = expected_w // 2, expected_h // 2
-            y = np.empty((expected_h, expected_w), dtype=np.uint8)
-            u = np.empty((ch, cw), dtype=np.uint8)
-            v = np.empty((ch, cw), dtype=np.uint8)
-            for r in range(expected_h):
-                y[r] = np.frombuffer(ctypes.string_at(y_addr + r * fr.y_stride, expected_w), dtype=np.uint8)
-            for r in range(ch):
-                u[r] = np.frombuffer(ctypes.string_at(u_addr + r * fr.uv_stride, cw), dtype=np.uint8)
-                v[r] = np.frombuffer(ctypes.string_at(v_addr + r * fr.uv_stride, cw), dtype=np.uint8)
-            yuv_frames.append((y, u, v))
-            nv12_bytes = ctypes.string_at(ctypes.cast(fr.nv12, ctypes.c_void_p).value, expected_w * expected_h * 3 // 2)
-            nv_y = np.frombuffer(nv12_bytes[:expected_w * expected_h], dtype=np.uint8).reshape(expected_h, expected_w)
-            nv_uv = np.frombuffer(nv12_bytes[expected_w * expected_h:], dtype=np.uint8).reshape(ch, cw, 2)
-            nv12_frames.append((nv_y.copy(), nv_uv.copy()))
+            if expect_zero_reorder:
+                assert rc == 1, f"cu264_dec_decode_au failed at AU {idx}: rc={rc}"
+            else:
+                assert rc in (0, 1), f"cu264_dec_decode_au failed at AU {idx}: rc={rc}"
+            if rc == 1:
+                yuv, nv = _extract_dec_frame(fr, expected_w, expected_h)
+                yuv_frames.append(yuv)
+                nv12_frames.append(nv)
+        while True:
+            fr = Cu264DecFrame()
+            rc = LIB.cu264_dec_flush(dec, ctypes.byref(fr))
+            assert rc in (0, 1), f"cu264_dec_flush failed: rc={rc}"
+            if rc == 0:
+                break
+            assert not expect_zero_reorder, "Zero-reorder stream delayed frames until flush!"
+            yuv, nv = _extract_dec_frame(fr, expected_w, expected_h)
+            yuv_frames.append(yuv)
+            nv12_frames.append(nv)
     finally:
         LIB.cu264_dec_destroy(dec)
     return yuv_frames, nv12_frames
@@ -266,9 +291,9 @@ def decode_with_ffmpeg(h264_path: Path, w: int, h: int) -> list[tuple[np.ndarray
     return out
 
 
-def verify_bitexact(name: str, h264_path: Path, w: int, h: int):
+def verify_bitexact(name: str, h264_path: Path, w: int, h: int, expect_zero_reorder: bool = True):
     ff = decode_with_ffmpeg(h264_path, w, h)
-    cu, nv = decode_with_cu264(h264_path, w, h)
+    cu, nv = decode_with_cu264(h264_path, w, h, expect_zero_reorder=expect_zero_reorder)
     assert len(ff) == len(cu), f"{name}: frame count mismatch ffmpeg={len(ff)} cu264={len(cu)}"
     max_dy = max_du = max_dv = 0
     for i, ((fy, fu, fv), (cy, cu_, cv), (ny, nuv)) in enumerate(zip(ff, cu, nv)):
@@ -366,8 +391,10 @@ def make_x264_stream(
     out_path: Path, w: int, h: int, refs: int, deblock: bool,
     profile: str = "baseline", weightp: int = 0, fade: bool = False,
     coder: int | None = None, cqm: str | None = None,
+    bframes: int = 0, b_pyramid: str | None = None, direct: str | None = None,
+    weightb: bool | None = None, open_gop: bool = False, frames: int = 24,
 ):
-    # Generate 24 complex test frames (textured noise + moving boxes + flash or fade) encoded by libx264!
+    # Generate test frames (textured noise + moving boxes + flash or fade) encoded by libx264!
     raw_path = out_path.with_suffix(".yuv")
     yy, xx = np.mgrid[0:h, 0:w]
     rng = np.random.default_rng(42)
@@ -376,7 +403,7 @@ def make_x264_stream(
     base_u = (100 + 30 * np.sin(xx[::2, ::2] * 0.04)).astype(np.float32)
     base_v = (150 + 30 * np.cos(yy[::2, ::2] * 0.04)).astype(np.float32)
     with open(raw_path, "wb") as f:
-        for i in range(24):
+        for i in range(frames):
             if fade:
                 gain = 0.4 + 0.05 * i
                 frame_y = np.clip(base_y * gain + i * 3, 16, 235).astype(np.uint8)
@@ -391,7 +418,15 @@ def make_x264_stream(
             f.write(frame_y.tobytes() + frame_u.tobytes() + frame_v.tobytes())
 
     cabac = (1 if profile in ("main", "high") else 0) if coder is None else coder
-    x264_params = f"bframes=0:cabac={cabac}:ref={refs}:deblock={1 if deblock else 0}:weightp={weightp}"
+    x264_params = f"bframes={bframes}:cabac={cabac}:ref={refs}:deblock={1 if deblock else 0}:weightp={weightp}"
+    if b_pyramid:
+        x264_params += f":b-pyramid={b_pyramid}"
+    if direct:
+        x264_params += f":direct={direct}"
+    if weightb is not None:
+        x264_params += f":weightb={1 if weightb else 0}"
+    if open_gop:
+        x264_params += ":open-gop=1"
     if cqm:
         x264_params += f":cqm={cqm}"
     subprocess.run([
@@ -401,6 +436,94 @@ def make_x264_stream(
         "-g", "12", "-x264-params", x264_params,
         "-f", "h264", str(out_path),
     ], check=True)
+
+
+def make_explicit_weighted_b_stream(out_path: Path):
+    """Synthesize a 64x16 Main CAVLC stream with explicit weighted_bipred_idc=1."""
+    bits: list[int] = []
+
+    def put(val: int, n: int):
+        for i in range(n - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    def ue(v: int):
+        x = v + 1
+        lz = x.bit_length() - 1
+        put(0, lz)
+        put(x, lz + 1)
+
+    def se(v: int):
+        ue(-2 * v if v <= 0 else 2 * v - 1)
+
+    def flush_nal(hdr: int) -> bytes:
+        put(1, 1)
+        while len(bits) & 7:
+            put(0, 1)
+        rbsp = bytes(
+            sum(bits[i + b] << (7 - b) for b in range(8))
+            for i in range(0, len(bits), 8)
+        )
+        bits.clear()
+        out = bytearray(b"\x00\x00\x00\x01" + bytes([hdr]))
+        zeros = 0
+        for byte in rbsp:
+            if zeros >= 2 and byte <= 3:
+                out.append(3)
+                zeros = 0
+            out.append(byte)
+            zeros = zeros + 1 if byte == 0 else 0
+        return bytes(out)
+
+    def encode_ipcm(is_idr: bool, fn: int, poc_lsb: int, by: int, bu: int, bv: int) -> bytes:
+        ue(0); ue(7 if is_idr else 5); ue(0); put(fn, 4)
+        if is_idr:
+            ue(0)
+        put(poc_lsb, 4)
+        put(0, 2 if is_idr else 3)
+        se(0); ue(1)
+        for _ in range(4):
+            if not is_idr:
+                ue(0)
+            ue(25 if is_idr else 30)
+            while len(bits) & 7:
+                put(0, 1)
+            for i in range(256):
+                put((by + (i & 31)) & 0xFF, 8)
+            for i in range(64):
+                put((bu + (i & 15)) & 0xFF, 8)
+            for i in range(64):
+                put((bv + (i & 15)) & 0xFF, 8)
+        return flush_nal(0x65 if is_idr else 0x41)
+
+    # SPS + PPS (weighted_bipred_idc = 1)
+    put(77, 8); put(0, 8); put(30, 8)
+    ue(0); ue(0); ue(0); ue(0); ue(2); put(0, 1)
+    ue(3); ue(0); put(1, 1); put(1, 1); put(0, 1); put(0, 1)
+    bs = bytearray(flush_nal(0x67))
+
+    ue(0); ue(0); put(0, 1); put(0, 1); ue(0); ue(0); ue(0); put(0, 1)
+    put(1, 2); se(0); se(0); se(0); put(1, 1); put(0, 2)
+    bs.extend(flush_nal(0x68))
+
+    bs.extend(encode_ipcm(True, 0, 0, 60, 100, 140))
+    bs.extend(encode_ipcm(False, 1, 4, 150, 180, 90))
+
+    # B-slice exercising B_L0_16x16, B_L1_16x16, B_Bi_16x16, and B_Bi_Bi_16x8
+    ue(0); ue(6); ue(0); put(2, 4); put(2, 4)
+    put(1, 1); put(0, 1); put(0, 1); put(0, 1)
+    ue(5); ue(6)
+    put(1, 1); se(48); se(-11); put(1, 1); se(80); se(7); se(40); se(-9)
+    put(1, 1); se(20); se(15); put(1, 1); se(52); se(-13); se(96); se(11)
+    se(0); ue(0); se(0); se(0)
+    ue(0); ue(1); se(3); se(-1); ue(0)
+    ue(0); ue(2); se(-2); se(2); ue(0)
+    ue(0); ue(3); se(1); se(2); se(-1); se(3); ue(0)
+    ue(0); ue(20)
+    for i in range(8):
+        se(1 if (i & 1) else -2)
+    ue(0)
+    bs.extend(flush_nal(0x01))
+    out_path.write_bytes(bytes(bs))
 
 
 def main():
@@ -464,6 +587,31 @@ def main():
     x264_h2 = TMPD / ("test_x264_high_360_cavlc_8x8.h264")
     make_x264_stream(x264_h2, 640, 360, refs=2, deblock=True, profile="high", weightp=0, coder=0)
     verify_bitexact("libx264_high_640x360_cavlc_8x8", x264_h2, 640, 360)
+
+    # B-Slice Conformance Gate (Main & High, CABAC & CAVLC, spatial & temporal direct, b-pyramid, open-gop, weightb=1/2)
+    x264_b0 = TMPD / "test_x264_main_360_bf3_spatial_wb.h264"
+    make_x264_stream(x264_b0, 640, 360, refs=3, deblock=True, profile="main", weightp=2,
+                     bframes=3, direct="spatial", weightb=True, frames=30)
+    verify_bitexact("libx264_main_640x360_bf3_spatial_weightb", x264_b0, 640, 360, expect_zero_reorder=False)
+
+    x264_b1 = TMPD / "test_x264_high_720_bf3_pyramid_temporal.h264"
+    make_x264_stream(x264_b1, 1280, 720, refs=4, deblock=True, profile="high", weightp=2, cqm="jvt",
+                     bframes=3, b_pyramid="normal", direct="temporal", weightb=True, frames=30)
+    verify_bitexact("libx264_high_720p_bf3_pyramid_temporal", x264_b1, 1280, 720, expect_zero_reorder=False)
+
+    x264_b2 = TMPD / "test_x264_high_360_bf3_pyramid_auto_opengop.h264"
+    make_x264_stream(x264_b2, 640, 360, refs=3, deblock=True, profile="high", weightp=2,
+                     bframes=3, b_pyramid="strict", direct="auto", weightb=True, open_gop=True, frames=30)
+    verify_bitexact("libx264_high_640x360_bf3_pyramid_auto_opengop", x264_b2, 640, 360, expect_zero_reorder=False)
+
+    x264_b3 = TMPD / "test_x264_high_360_bf3_cavlc_spatial.h264"
+    make_x264_stream(x264_b3, 640, 360, refs=3, deblock=True, profile="high", coder=0,
+                     bframes=3, b_pyramid="none", direct="spatial", weightb=False, frames=30)
+    verify_bitexact("libx264_high_640x360_bf3_cavlc_spatial", x264_b3, 640, 360, expect_zero_reorder=False)
+
+    wb1_path = TMPD / "test_explicit_weightb1_64x16.h264"
+    make_explicit_weighted_b_stream(wb1_path)
+    verify_bitexact("explicit_weighted_bipred_idc1_64x16", wb1_path, 64, 16, expect_zero_reorder=False)
 
     # Tier 1 API & Pipe Tests: YUV420p byte-identical vs NV12 + Y4M/stdin/stdout streaming roundtrip
     assert LIB.cu264_device_count() >= 1
@@ -595,6 +743,7 @@ def main():
     cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
     cu.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
+    cu.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
 
     # Exact parity check: tight 1280x720 GPU NV12 == host NV12
     yy_hd, xx_hd = np.mgrid[0:720, 0:1280]
@@ -666,6 +815,48 @@ def main():
         y_p = psnr(exp_y, dec_r[0])
         assert y_p > 38.0, f"{fmt_name} GPU conversion Y-PSNR too low: {y_p}"
         print(f"[PASS] zero_copy_{fmt_name.lower()}_strided_crop (640x360, pitch={r_pitch}): decoded cleanly, Y-PSNR={y_p:.2f} dB!")
+    # 4. Zero-copy GPU decode + flush on reordered B-pyramid open-GOP stream (NV12 + cropped YUV420p pointers)
+    def download_dev_plane(dev_ptr: int, stride: int, row_bytes: int, rows: int) -> np.ndarray:
+        buf = np.empty((rows, stride), dtype=np.uint8)
+        assert cu.cuMemcpyDtoH_v2(buf.ctypes.data, dev_ptr, buf.nbytes) == 0
+        return buf[:, :row_bytes].copy()
+
+    def collect_dev_frame(df: Cu264DecDevFrame, w: int, h: int, out_list: list):
+        assert df.width == w and df.height == h
+        nv_y = download_dev_plane(df.nv12, df.nv12_stride, w, h)
+        nv_uv = download_dev_plane(df.nv12 + df.nv12_stride * h, df.nv12_stride, w, h // 2)
+        py = download_dev_plane(df.y, df.y_stride, w, h)
+        pu = download_dev_plane(df.u, df.uv_stride, w // 2, h // 2)
+        pv = download_dev_plane(df.v, df.uv_stride, w // 2, h // 2)
+        assert np.array_equal(nv_y, py)
+        assert np.array_equal(nv_uv[:, 0::2], pu)
+        assert np.array_equal(nv_uv[:, 1::2], pv)
+        out_list.append((py, pu, pv))
+
+    ff_dev_b = decode_with_ffmpeg(x264_b2, 640, 360)
+    cu_dev_b = []
+    for idx_au, au_b in enumerate(split_annexb_aus(x264_b2.read_bytes())):
+        buf_au = (ctypes.c_uint8 * len(au_b)).from_buffer_copy(au_b)
+        df = Cu264DecDevFrame()
+        rc = LIB.cu264_dec_decode_au_device(z_dec_hd, ctypes.cast(buf_au, ctypes.c_void_p), len(au_b), ctypes.byref(df))
+        assert rc in (0, 1), f"cu264_dec_decode_au_device failed at AU {idx_au}: rc={rc}"
+        if rc == 1:
+            collect_dev_frame(df, 640, 360, cu_dev_b)
+    dev_flushed = 0
+    while True:
+        df = Cu264DecDevFrame()
+        rc = LIB.cu264_dec_flush_device(z_dec_hd, ctypes.byref(df))
+        assert rc in (0, 1), f"cu264_dec_flush_device failed: rc={rc}"
+        if rc == 0:
+            break
+        dev_flushed += 1
+        collect_dev_frame(df, 640, 360, cu_dev_b)
+    assert dev_flushed > 0 and len(cu_dev_b) == len(ff_dev_b)
+    assert all(
+        np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]) and np.array_equal(a[2], b[2])
+        for a, b in zip(ff_dev_b, cu_dev_b)
+    ), "Zero-copy B-frame device decode/flush mismatch vs ffmpeg!"
+    print(f"[PASS] zero_copy_device_bframe_flush (640x360 open-gop b-pyramid): {len(cu_dev_b)} frames (flushed={dev_flushed}) BIT-EXACT!")
     LIB.cu264_dec_destroy(z_dec_hd)
 
     print("\n[ALL PASS] Milestone 2, Milestone 3, CLI Y4M/YUV420p & Zero-Copy GPU pipelines verified!")
