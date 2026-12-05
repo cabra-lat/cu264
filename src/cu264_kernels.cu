@@ -5,9 +5,9 @@
  *   - 6-tap Wiener Quarter-Pel / Half-Pel Luma MC + 1/8-pel Bilinear Chroma MC
  *   - Encoder v2: k_pframe_me (with half-pel & Intra MB heuristic), k_pframe_encode_mb,
  *                 k_iframe_diag (full or Intra-in-P), k_deblock_enc_diag
- *   - Decoder v1: k_dec_inter_mb (multi-ref + up to 4x4 partitions), k_dec_intra_diag
- *                 (I_16x16 V/H/DC/Plane, all 9 I_4x4 modes, I_PCM, Chroma DC/H/V/Plane),
- *                 k_deblock_dec_diag, k_pack_nv12
+ *   - Decoder:    k_dec_inter_mb (multi-ref + up to 4x4 partitions), k_dec_intra_persistent / _diag
+ *                 (I_16x16 V/H/DC/Plane, 9 I_4x4/I_8x8 modes, I_PCM, Chroma DC/H/V/Plane),
+ *                 k_deblock_dec_persistent / _diag, k_pack_nv12
  *
  * Copyright (C) 2026 cabra-lat
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -4054,22 +4054,16 @@ __device__ __forceinline__ int dec_bipred_combine(
 }
 
 /* Parallel 32-thread CTA per active MB for Decoder ITU-T Sec. 8.7 in-loop deblocking */
-extern "C" __global__ void k_deblock_dec_diag(
-    uint8_t * __restrict__ rec_y,
-    uint8_t * __restrict__ rec_u,
-    uint8_t * __restrict__ rec_v,
+template<typename RecPtr>
+__device__ __forceinline__ void deblock_dec_mb_step(
+    RecPtr rec_y,
+    RecPtr rec_u,
+    RecPtr rec_v,
     const Cu264DecMbMeta * __restrict__ meta,
-    int w, int mb_w, int mb_h, int step,
+    int w, int mb_w, int mb_x, int mb_y,
     int alpha_off, int beta_off, int chroma_qp_off,
     const Cu264DecDpbPtrs * __restrict__ dpb
 ) {
-    int idx = (int)blockIdx.x;
-    int y_min = step - (mb_w - 1);
-    int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
-    int mb_y = min_my + idx;
-    int mb_x = step - 2 * mb_y;
-    if (mb_y < 0 || mb_y >= mb_h || mb_x < 0 || mb_x >= mb_w) return;
-
     int tid = (int)threadIdx.x; // 0..31: 0..15 Luma, 16..23 Chroma U, 24..31 Chroma V
     int cw = w >> 1;
     int mb_q = mb_y * mb_w + mb_x;
@@ -4115,8 +4109,8 @@ extern "C" __global__ void k_deblock_dec_diag(
                     int tc0 = (bS <= 3) ? (int)c_tc0[idxA][bS - 1] : 0;
                     int gx = mb_x * 16 + ex4 * 4;
                     int gy = mb_y * 16 + tid;
-                    uint8_t *row = &rec_y[gy * w + gx];
-                    filter_luma_sample_edge(
+                    RecPtr row = &rec_y[gy * w + gx];
+                    filter_luma_sample_edge_t<RecPtr>(
                         &row[-4], &row[-3], &row[-2], &row[-1],
                         &row[0], &row[1], &row[2], &row[3],
                         bS, alpha, beta, tc0
@@ -4126,8 +4120,8 @@ extern "C" __global__ void k_deblock_dec_diag(
                 int ctc0 = (bS <= 3) ? (int)c_tc0[idxcA][bS - 1] : 0;
                 int cx = mb_x * 8 + ex4 * 2;
                 int cy = mb_y * 8 + (tid & 7);
-                uint8_t *rc = is_v ? &rec_v[cy * cw + cx] : &rec_u[cy * cw + cx];
-                filter_chroma_sample_edge(&rc[-2], &rc[-1], &rc[0], &rc[1], bS, calpha, cbeta, ctc0);
+                RecPtr rc = is_v ? &rec_v[cy * cw + cx] : &rec_u[cy * cw + cx];
+                filter_chroma_sample_edge_t<RecPtr>(&rc[-2], &rc[-1], &rc[0], &rc[1], bS, calpha, cbeta, ctc0);
             }
         }
     }
@@ -4169,7 +4163,7 @@ extern "C" __global__ void k_deblock_dec_diag(
                     int tc0 = (bS <= 3) ? (int)c_tc0[idxA][bS - 1] : 0;
                     int col = mb_x * 16 + tid;
                     int gy = mb_y * 16 + ey4 * 4;
-                    filter_luma_sample_edge(
+                    filter_luma_sample_edge_t<RecPtr>(
                         &rec_y[(gy - 4) * w + col], &rec_y[(gy - 3) * w + col],
                         &rec_y[(gy - 2) * w + col], &rec_y[(gy - 1) * w + col],
                         &rec_y[(gy + 0) * w + col], &rec_y[(gy + 1) * w + col],
@@ -4181,14 +4175,79 @@ extern "C" __global__ void k_deblock_dec_diag(
                 int ctc0 = (bS <= 3) ? (int)c_tc0[idxcA][bS - 1] : 0;
                 int col = mb_x * 8 + (tid & 7);
                 int cy = mb_y * 8 + ey4 * 2;
-                uint8_t *plane = is_v ? rec_v : rec_u;
-                filter_chroma_sample_edge(
+                RecPtr plane = is_v ? rec_v : rec_u;
+                filter_chroma_sample_edge_t<RecPtr>(
                     &plane[(cy - 2) * cw + col], &plane[(cy - 1) * cw + col],
                     &plane[(cy + 0) * cw + col], &plane[(cy + 1) * cw + col],
                     bS, calpha, cbeta, ctc0
                 );
             }
         }
+    }
+}
+
+extern "C" __global__ void k_deblock_dec_diag(
+    uint8_t * __restrict__ rec_y,
+    uint8_t * __restrict__ rec_u,
+    uint8_t * __restrict__ rec_v,
+    const Cu264DecMbMeta * __restrict__ meta,
+    int w, int mb_w, int mb_h, int step,
+    int alpha_off, int beta_off, int chroma_qp_off,
+    const Cu264DecDpbPtrs * __restrict__ dpb
+) {
+    int idx = (int)blockIdx.x;
+    int y_min = step - (mb_w - 1);
+    int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
+    int mb_y = min_my + idx;
+    int mb_x = step - 2 * mb_y;
+    if (mb_y < 0 || mb_y >= mb_h || mb_x < 0 || mb_x >= mb_w) return;
+    deblock_dec_mb_step<uint8_t *>(
+        rec_y, rec_u, rec_v, meta, w, mb_w, mb_x, mb_y,
+        alpha_off, beta_off, chroma_qp_off, dpb
+    );
+}
+
+extern "C" __global__ void k_deblock_dec_persistent(
+    uint8_t * __restrict__ rec_y,
+    uint8_t * __restrict__ rec_u,
+    uint8_t * __restrict__ rec_v,
+    const Cu264DecMbMeta * __restrict__ meta,
+    int w, int mb_w, int mb_h,
+    int alpha_off, int beta_off, int chroma_qp_off,
+    const Cu264DecDpbPtrs * __restrict__ dpb,
+    uint32_t * __restrict__ wave_state
+) {
+    __shared__ int s_row;
+    int tid = (int)threadIdx.x;
+    uint32_t *row_next = &wave_state[0];
+    uint32_t *row_prog = &wave_state[1];
+
+    int mb_y = (int)blockIdx.x;
+    while (mb_y < mb_h) {
+        for (int mb_x = 0; mb_x < mb_w; mb_x++) {
+            if (mb_y > 0) {
+                if (tid == 0) {
+                    int need = (mb_x + 1 < mb_w) ? (mb_x + 2) : mb_w;
+                    while ((int)atomicAdd(&row_prog[mb_y - 1], 0u) < need) {}
+                }
+                __syncthreads();
+            }
+            deblock_dec_mb_step<volatile uint8_t *>(
+                (volatile uint8_t *)rec_y,
+                (volatile uint8_t *)rec_u,
+                (volatile uint8_t *)rec_v,
+                meta, w, mb_w, mb_x, mb_y,
+                alpha_off, beta_off, chroma_qp_off, dpb
+            );
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                atomicExch(&row_prog[mb_y], (uint32_t)(mb_x + 1));
+            }
+        }
+        if (tid == 0) s_row = (int)atomicAdd(row_next, 1u);
+        __syncthreads();
+        mb_y = s_row;
     }
 }
 
@@ -4429,7 +4488,8 @@ extern "C" __global__ void k_dec_inter_mb(
     }
 }
 
-/* ── Decoder Kernel 2: Wavefront Intra Reconstruction (I_16x16 + I_4x4 + I_PCM) ── */
+/* ── Decoder Kernel 2: Wavefront Intra Reconstruction (I_16x16 + I_4x4 + I_8x8 + I_PCM) ── */
+template<int VOLATILE_NEIGH>
 __device__ void pred_intra4x4_block(
     const uint8_t *rec_y, int w, int mb_w, int mb_x, int mb_y, int bx4, int by4,
     int mode, int have_l, int have_t, int have_tr, int have_tl, int pred_out[16]
@@ -4437,12 +4497,17 @@ __device__ void pred_intra4x4_block(
     int gx = mb_x * 16 + bx4 * 4;
     int gy = mb_y * 16 + by4 * 4;
     uint8_t T[8], L[4], TL = 128;
+    int vol_t = VOLATILE_NEIGH && (by4 == 0);
+    int vol_l = VOLATILE_NEIGH && (bx4 == 0);
+    int vol_tl = VOLATILE_NEIGH && (bx4 == 0 || by4 == 0);
 
     if (have_t) {
         const uint8_t *trow = &rec_y[(gy - 1) * w + gx];
-        T[0] = trow[0]; T[1] = trow[1]; T[2] = trow[2]; T[3] = trow[3];
+        T[0] = ld_vol_u8(&trow[0], vol_t); T[1] = ld_vol_u8(&trow[1], vol_t);
+        T[2] = ld_vol_u8(&trow[2], vol_t); T[3] = ld_vol_u8(&trow[3], vol_t);
         if (have_tr) {
-            T[4] = trow[4]; T[5] = trow[5]; T[6] = trow[6]; T[7] = trow[7];
+            T[4] = ld_vol_u8(&trow[4], vol_t); T[5] = ld_vol_u8(&trow[5], vol_t);
+            T[6] = ld_vol_u8(&trow[6], vol_t); T[7] = ld_vol_u8(&trow[7], vol_t);
         } else {
             T[4] = T[5] = T[6] = T[7] = T[3];
         }
@@ -4450,12 +4515,12 @@ __device__ void pred_intra4x4_block(
         for (int i = 0; i < 8; i++) T[i] = 128;
     }
     if (have_l) {
-        for (int i = 0; i < 4; i++) L[i] = rec_y[(gy + i) * w + (gx - 1)];
+        for (int i = 0; i < 4; i++) L[i] = ld_vol_u8(&rec_y[(gy + i) * w + (gx - 1)], vol_l);
     } else {
         for (int i = 0; i < 4; i++) L[i] = 128;
     }
     if (have_tl) {
-        TL = rec_y[(gy - 1) * w + (gx - 1)];
+        TL = ld_vol_u8(&rec_y[(gy - 1) * w + (gx - 1)], vol_tl);
     }
 
     uint8_t d[9] = { L[3], L[2], L[1], L[0], TL, T[0], T[1], T[2], T[3] };
@@ -4520,6 +4585,7 @@ __device__ void pred_intra4x4_block(
     (void)mb_w;
 }
 
+template<int VOLATILE_NEIGH>
 __device__ void pred_intra8x8_block(
     const uint8_t *rec_y, int w, int mb_x, int mb_y, int bx8, int by8,
     int mode, int have_l, int have_t, int have_tr, int have_tl, int pred_out[64]
@@ -4527,12 +4593,15 @@ __device__ void pred_intra8x8_block(
     int gx = mb_x * 16 + bx8 * 8;
     int gy = mb_y * 16 + by8 * 8;
     int T[16], L[8], TL = 128;
+    int vol_t = VOLATILE_NEIGH && (by8 == 0);
+    int vol_l = VOLATILE_NEIGH && (bx8 == 0);
+    int vol_tl = VOLATILE_NEIGH && (bx8 == 0 || by8 == 0);
 
     if (have_t) {
         const uint8_t *trow = &rec_y[(gy - 1) * w + gx];
-        for (int i = 0; i < 8; i++) T[i] = (int)trow[i];
+        for (int i = 0; i < 8; i++) T[i] = (int)ld_vol_u8(&trow[i], vol_t);
         if (have_tr) {
-            for (int i = 0; i < 8; i++) T[8 + i] = (int)trow[8 + i];
+            for (int i = 0; i < 8; i++) T[8 + i] = (int)ld_vol_u8(&trow[8 + i], vol_t);
         } else {
             for (int i = 8; i < 16; i++) T[i] = T[7];
         }
@@ -4540,12 +4609,12 @@ __device__ void pred_intra8x8_block(
         for (int i = 0; i < 16; i++) T[i] = 128;
     }
     if (have_l) {
-        for (int i = 0; i < 8; i++) L[i] = (int)rec_y[(gy + i) * w + (gx - 1)];
+        for (int i = 0; i < 8; i++) L[i] = (int)ld_vol_u8(&rec_y[(gy + i) * w + (gx - 1)], vol_l);
     } else {
         for (int i = 0; i < 8; i++) L[i] = 128;
     }
     if (have_tl) {
-        TL = (int)rec_y[(gy - 1) * w + (gx - 1)];
+        TL = (int)ld_vol_u8(&rec_y[(gy - 1) * w + (gx - 1)], vol_tl);
     }
 
     uint8_t TF[16], LF[8], d8[17];
@@ -4557,22 +4626,17 @@ __device__ void pred_intra8x8_block(
     }
 }
 
-extern "C" __global__ void k_dec_intra_diag(
+template<int VOLATILE_NEIGH>
+__device__ __forceinline__ void dec_intra_mb_step(
     uint8_t * __restrict__ rec_y,
     uint8_t * __restrict__ rec_u,
     uint8_t * __restrict__ rec_v,
     const Cu264DecMbMeta * __restrict__ meta,
     const int16_t * __restrict__ nz_blocks,
     const uint8_t * __restrict__ pcm_buf,
-    int w, int mb_w, int mb_h, int step, int chroma_qp_off,
+    int w, int mb_w, int mb_x, int mb_y, int chroma_qp_off,
     const Cu264DecDpbPtrs * __restrict__ dpb
 ) {
-    int k_idx = blockIdx.x;
-    int y_min = step - (mb_w - 1);
-    int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
-    int mb_y = min_my + k_idx;
-    int mb_x = step - 2 * mb_y;
-    if (mb_x < 0 || mb_x >= mb_w || mb_y < 0 || mb_y >= mb_h) return;
     int mb_idx = mb_y * mb_w + mb_x;
     const Cu264DecMbMeta *m = &meta[mb_idx];
     if (m->mb_kind == 0) return; // Inter MB already done!
@@ -4620,19 +4684,19 @@ extern "C" __global__ void k_dec_intra_diag(
 
     // Load neighbor borders cleanly before writing MB pixels
     if (tid < 16) {
-        s_top_y[tid]  = mb_have_t ? rec_y[(mb_y * 16 - 1) * w + (mb_x * 16 + tid)] : 128;
-        s_left_y[tid] = mb_have_l ? rec_y[(mb_y * 16 + tid) * w + (mb_x * 16 - 1)] : 128;
+        s_top_y[tid]  = mb_have_t ? ld_vol_u8(&rec_y[(mb_y * 16 - 1) * w + (mb_x * 16 + tid)], VOLATILE_NEIGH) : 128;
+        s_left_y[tid] = mb_have_l ? ld_vol_u8(&rec_y[(mb_y * 16 + tid) * w + (mb_x * 16 - 1)], VOLATILE_NEIGH) : 128;
     }
     if (tid < 8) {
-        s_top_u[tid]  = mb_have_t ? rec_u[(mb_y * 8 - 1) * cw + (mb_x * 8 + tid)] : 128;
-        s_left_u[tid] = mb_have_l ? rec_u[(mb_y * 8 + tid) * cw + (mb_x * 8 - 1)] : 128;
-        s_top_v[tid]  = mb_have_t ? rec_v[(mb_y * 8 - 1) * cw + (mb_x * 8 + tid)] : 128;
-        s_left_v[tid] = mb_have_l ? rec_v[(mb_y * 8 + tid) * cw + (mb_x * 8 - 1)] : 128;
+        s_top_u[tid]  = mb_have_t ? ld_vol_u8(&rec_u[(mb_y * 8 - 1) * cw + (mb_x * 8 + tid)], VOLATILE_NEIGH) : 128;
+        s_left_u[tid] = mb_have_l ? ld_vol_u8(&rec_u[(mb_y * 8 + tid) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
+        s_top_v[tid]  = mb_have_t ? ld_vol_u8(&rec_v[(mb_y * 8 - 1) * cw + (mb_x * 8 + tid)], VOLATILE_NEIGH) : 128;
+        s_left_v[tid] = mb_have_l ? ld_vol_u8(&rec_v[(mb_y * 8 + tid) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
     }
     if (tid == 0) {
-        s_tl_y = mb_have_tl ? rec_y[(mb_y * 16 - 1) * w + (mb_x * 16 - 1)] : 128;
-        s_tl_u = mb_have_tl ? rec_u[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)] : 128;
-        s_tl_v = mb_have_tl ? rec_v[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)] : 128;
+        s_tl_y = mb_have_tl ? ld_vol_u8(&rec_y[(mb_y * 16 - 1) * w + (mb_x * 16 - 1)], VOLATILE_NEIGH) : 128;
+        s_tl_u = mb_have_tl ? ld_vol_u8(&rec_u[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
+        s_tl_v = mb_have_tl ? ld_vol_u8(&rec_v[(mb_y * 8 - 1) * cw + (mb_x * 8 - 1)], VOLATILE_NEIGH) : 128;
     }
     __syncthreads();
 
@@ -4840,8 +4904,8 @@ extern "C" __global__ void k_dec_intra_diag(
             int have_tr = (by8 == 0) ? ((bx8 == 0) ? mb_have_t : mb_have_tr) : ((bx8 == 0) ? 1 : 0);
             int have_tl = (bx8 > 0 && by8 > 0) ? 1 : ((bx8 == 0 && by8 > 0) ? mb_have_l : ((bx8 > 0 && by8 == 0) ? mb_have_t : mb_have_tl));
             int pred8[64];
-            pred_intra8x8_block(rec_y, w, mb_x, mb_y, bx8, by8, (int)m->intra4x4_modes[q * 4],
-                                have_l, have_t, have_tr, have_tl, pred8);
+            pred_intra8x8_block<VOLATILE_NEIGH>(rec_y, w, mb_x, mb_y, bx8, by8, (int)m->intra4x4_modes[q * 4],
+                                                have_l, have_t, have_tr, have_tl, pred8);
             int gx = mb_x * 16 + bx8 * 8, gy = mb_y * 16 + by8 * 8;
             if ((mask >> q) & 1u) {
                 int rank = 4 * __popc(mask & ((1u << q) - 1u));
@@ -4873,8 +4937,8 @@ extern "C" __global__ void k_dec_intra_diag(
             else have_tl = mb_have_tl;
 
             int pred[16];
-            pred_intra4x4_block(rec_y, w, mb_w, mb_x, mb_y, bx4, by4, (int)m->intra4x4_modes[b],
-                                have_l, have_t, have_tr, have_tl, pred);
+            pred_intra4x4_block<VOLATILE_NEIGH>(rec_y, w, mb_w, mb_x, mb_y, bx4, by4, (int)m->intra4x4_modes[b],
+                                                have_l, have_t, have_tr, have_tl, pred);
 
             int gx = mb_x * 16 + bx4 * 4, gy = mb_y * 16 + by4 * 4;
             if ((mask >> b) & 1u) {
@@ -4892,6 +4956,75 @@ extern "C" __global__ void k_dec_intra_diag(
                 for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) dst[r * w + c] = (uint8_t)pred[r * 4 + c];
             }
         }
+    }
+}
+
+extern "C" __global__ void k_dec_intra_diag(
+    uint8_t * __restrict__ rec_y,
+    uint8_t * __restrict__ rec_u,
+    uint8_t * __restrict__ rec_v,
+    const Cu264DecMbMeta * __restrict__ meta,
+    const int16_t * __restrict__ nz_blocks,
+    const uint8_t * __restrict__ pcm_buf,
+    int w, int mb_w, int mb_h, int step, int chroma_qp_off,
+    const Cu264DecDpbPtrs * __restrict__ dpb
+) {
+    int k_idx = blockIdx.x;
+    int y_min = step - (mb_w - 1);
+    int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
+    int mb_y = min_my + k_idx;
+    int mb_x = step - 2 * mb_y;
+    if (mb_x < 0 || mb_x >= mb_w || mb_y < 0 || mb_y >= mb_h) return;
+    dec_intra_mb_step<0>(
+        rec_y, rec_u, rec_v, meta, nz_blocks, pcm_buf,
+        w, mb_w, mb_x, mb_y, chroma_qp_off, dpb
+    );
+}
+
+extern "C" __global__ void k_dec_intra_persistent(
+    uint8_t * __restrict__ rec_y,
+    uint8_t * __restrict__ rec_u,
+    uint8_t * __restrict__ rec_v,
+    const Cu264DecMbMeta * __restrict__ meta,
+    const int16_t * __restrict__ nz_blocks,
+    const uint8_t * __restrict__ pcm_buf,
+    int w, int mb_w, int mb_h, int chroma_qp_off,
+    const Cu264DecDpbPtrs * __restrict__ dpb,
+    uint32_t * __restrict__ wave_state
+) {
+    __shared__ int s_row;
+    int tid = (int)threadIdx.x;
+    uint32_t *row_next = &wave_state[0];
+    uint32_t *row_prog = &wave_state[1];
+
+    int mb_y = (int)blockIdx.x;
+    while (mb_y < mb_h) {
+        for (int mb_x = 0; mb_x < mb_w; mb_x++) {
+            uint8_t kind = meta[mb_y * mb_w + mb_x].mb_kind;
+            if (kind != 0) {
+                if (mb_y > 0) {
+                    if (tid == 0) {
+                        int need = (mb_x + 1 < mb_w) ? (mb_x + 2) : mb_w;
+                        while ((int)atomicAdd(&row_prog[mb_y - 1], 0u) < need) {}
+                    }
+                    __syncthreads();
+                }
+                dec_intra_mb_step<1>(
+                    rec_y, rec_u, rec_v, meta, nz_blocks, pcm_buf,
+                    w, mb_w, mb_x, mb_y, chroma_qp_off, dpb
+                );
+                __syncthreads();
+                if (tid == 0) {
+                    __threadfence();
+                    atomicExch(&row_prog[mb_y], (uint32_t)(mb_x + 1));
+                }
+            } else {
+                if (tid == 0) atomicExch(&row_prog[mb_y], (uint32_t)(mb_x + 1));
+            }
+        }
+        if (tid == 0) s_row = (int)atomicAdd(row_next, 1u);
+        __syncthreads();
+        mb_y = s_row;
     }
 }
 

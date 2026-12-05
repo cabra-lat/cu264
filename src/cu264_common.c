@@ -250,6 +250,25 @@ void cu264_ctx_release(CUdevice dev, CUcontext ctx, int is_primary) {
     }
 }
 
+int cu264_compute_persistent_grid(CUdevice dev, CUfunction fn, int mb_h) {
+    if (mb_h <= 0 || !fn || !g_cu264_cu.cuDeviceGetAttribute ||
+        !g_cu264_cu.cuOccupancyMaxActiveBlocksPerMultiprocessor) {
+        return 0;
+    }
+    int sm_count = 0, occ_sm = 0;
+    if (g_cu264_cu.cuDeviceGetAttribute(&sm_count, 16, dev) != 0 || sm_count <= 0) return 0;
+    if (g_cu264_cu.cuOccupancyMaxActiveBlocksPerMultiprocessor(&occ_sm, fn, 32, 0) != 0 || occ_sm <= 0) return 0;
+    int total_cap = sm_count * occ_sm;
+    int safe_cap = (total_cap > 4) ? (total_cap - 2) : total_cap;
+    int k = (mb_h < safe_cap) ? mb_h : safe_cap;
+    return (k >= 1) ? k : 1;
+}
+
+void cu264_reset_wave_state(CUdeviceptr d_wave_state, int grid_k, int mb_h, CUstream strm) {
+    g_cu264_cu.cuMemsetD32Async(d_wave_state, (uint32_t)grid_k, 1, strm);
+    g_cu264_cu.cuMemsetD32Async(d_wave_state + 4, 0u, (size_t)mb_h, strm);
+}
+
 int cu264_probe_device(int device_id, char *device_name, int max_len) {
     CUdevice dev = 0;
     if (cu264_resolve_device(device_id, &dev) != 0) return 0;
@@ -266,10 +285,16 @@ int cu264_probe_device(int device_id, char *device_name, int max_len) {
         "k_pframe_me",
         "k_pframe_encode_mb",
         "k_iframe_diag",
+        "k_iframe_high_diag",
+        "k_iframe_high_fast_diag",
         "k_iframe_persistent",
+        "k_iframe_high_persistent",
+        "k_iframe_high_fast_persistent",
         "k_iframe_i16_persistent",
         "k_p_intra_diag",
+        "k_p_intra_high_diag",
         "k_p_intra_persistent",
+        "k_p_intra_high_persistent",
         "k_aq_resolve",
         "k_deblock_enc_diag",
         "k_deblock_enc_persistent",
@@ -277,7 +302,9 @@ int cu264_probe_device(int device_id, char *device_name, int max_len) {
         "k_enc_stage_rgb32",
         "k_dec_inter_mb",
         "k_dec_intra_diag",
+        "k_dec_intra_persistent",
         "k_deblock_dec_diag",
+        "k_deblock_dec_persistent",
         "k_pack_nv12",
         NULL
     };

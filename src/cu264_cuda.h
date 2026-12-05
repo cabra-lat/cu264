@@ -191,6 +191,8 @@ int cu264_ctx_acquire(CUdevice dev, CUcontext *out_ctx, int *out_is_primary);
 void cu264_ctx_release(CUdevice dev, CUcontext ctx, int is_primary);
 const char *cu264_get_ptx(void);
 double cu264_mono_ms(void);
+int cu264_compute_persistent_grid(CUdevice dev, CUfunction fn, int mb_h);
+void cu264_reset_wave_state(CUdeviceptr d_wave_state, int grid_k, int mb_h, CUstream strm);
 
 /* ── Host <-> CUDA Device ABI Structs (must match cu264_kernels.cu bit-for-bit) ── */
 

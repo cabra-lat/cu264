@@ -346,9 +346,13 @@ typedef struct {
     CUstream   cap_stream;
     CUfunction fn_dec_inter;
     CUfunction fn_dec_intra;
+    CUfunction fn_dec_intra_persist;
     CUfunction fn_deblock;
+    CUfunction fn_deblock_persist;
     CUfunction fn_pack_nv12;
     CUfunction fn_stage_yuv;
+    int        persist_grid_intra;
+    int        persist_grid_deblock;
 
     DecDpbSlot dpb[CU264_MAX_DPB_SLOTS];
     int cur_slot;
@@ -377,6 +381,7 @@ typedef struct {
     CUdeviceptr d_nz_blocks;
     CUdeviceptr d_pcm_buf;
     CUdeviceptr d_nv12_out;
+    CUdeviceptr d_wave_state;
 
     Cu264DecMbMeta *h_meta;
     int16_t *h_nz_blocks;
@@ -596,6 +601,7 @@ static void free_picture_buffers(Cu264DecCtx *d) {
         if (d->d_nz_blocks) g_cu264_cu.cuMemFree_v2(d->d_nz_blocks);
         if (d->d_pcm_buf) g_cu264_cu.cuMemFree_v2(d->d_pcm_buf);
         if (d->d_nv12_out) g_cu264_cu.cuMemFree_v2(d->d_nv12_out);
+        if (d->d_wave_state) g_cu264_cu.cuMemFree_v2(d->d_wave_state);
         if (d->h_meta) g_cu264_cu.cuMemFreeHost(d->h_meta);
         if (d->h_nz_blocks) g_cu264_cu.cuMemFreeHost(d->h_nz_blocks);
         if (d->h_pcm_buf) g_cu264_cu.cuMemFreeHost(d->h_pcm_buf);
@@ -609,7 +615,8 @@ static void free_picture_buffers(Cu264DecCtx *d) {
             d->dpb[i].col_mbs = NULL;
         }
     }
-    d->d_meta = d->d_nz_blocks = d->d_pcm_buf = d->d_nv12_out = 0;
+    d->d_meta = d->d_nz_blocks = d->d_pcm_buf = d->d_nv12_out = d->d_wave_state = 0;
+    d->persist_grid_intra = d->persist_grid_deblock = 0;
     d->h_meta = NULL; d->h_nz_blocks = NULL; d->h_pcm_buf = NULL;
     d->h_out_y = d->h_out_u = d->h_out_v = d->h_out_nv12 = NULL;
     free(d->nz_y); free(d->nz_u); free(d->nz_v); free(d->mb_slice_id);
@@ -671,6 +678,9 @@ static int ensure_picture_buffers(Cu264DecCtx *d, const DecSps *sps) {
     if (g_cu264_cu.cuMemAlloc_v2(&d->d_nz_blocks, nz_sz) != 0) return -1;
     if (g_cu264_cu.cuMemAlloc_v2(&d->d_pcm_buf, (size_t)d->pcm_cap_mbs * 384u) != 0) return -1;
     if (g_cu264_cu.cuMemAlloc_v2(&d->d_nv12_out, (size_t)ow * oh * 3u / 2u) != 0) return -1;
+    if (g_cu264_cu.cuMemAlloc_v2(&d->d_wave_state, (size_t)(1 + d->mb_h) * sizeof(uint32_t)) != 0) return -1;
+    d->persist_grid_intra = cu264_compute_persistent_grid(d->cu_dev, d->fn_dec_intra_persist, d->mb_h);
+    d->persist_grid_deblock = cu264_compute_persistent_grid(d->cu_dev, d->fn_deblock_persist, d->mb_h);
 
     if (g_cu264_cu.cuMemAllocHost_v2((void **)&d->h_meta, meta_sz) != 0) return -1;
     if (g_cu264_cu.cuMemAllocHost_v2((void **)&d->h_nz_blocks, nz_sz) != 0) return -1;
@@ -3318,122 +3328,143 @@ static int parse_and_launch_slice(
     }
 
     if (intra_mb_cnt > 0) {
-        DecDpbSlot *slot = &d->dpb[d->cur_slot];
-        int use_graph = 0;
-        if (g_cu264_cu.has_graphs && d->cap_stream) {
-            if (!slot->intra_valid || slot->intra_cqp_off != cqp_off) {
-                if (slot->intra_graph) {
-                    g_cu264_cu.cuGraphExecDestroy(slot->intra_graph);
-                    slot->intra_graph = NULL;
-                    slot->intra_valid = 0;
-                }
-                CUgraph g = NULL;
-                if (g_cu264_cu.cuStreamBeginCapture_v2(d->cap_stream, CU264_STREAM_CAPTURE_THREAD_LOCAL) == 0) {
-                    int max_intra_step = (mb_w - 1) + 2 * (mb_h - 1);
-                    for (int step = 0; step <= max_intra_step; step++) {
-                        int y_min = step - (mb_w - 1);
-                        int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
-                        int max_my = (step >> 1);
-                        if (max_my >= mb_h) max_my = mb_h - 1;
-                        int cnt = max_my - min_my + 1;
-                        if (cnt <= 0) continue;
-                        void *intra_args[12] = {
-                            &rec_y, &rec_u, &rec_v,
-                            &d->d_meta, &d->d_nz_blocks, &d->d_pcm_buf,
-                            &w, &mb_w, &mb_h, &step, &cqp_off, &d->d_dpb_ptrs
-                        };
-                        g_cu264_cu.cuLaunchKernel(d->fn_dec_intra, (unsigned)cnt, 1, 1, 32, 1, 1, 0, d->cap_stream, intra_args, NULL);
+        if (d->persist_grid_intra > 0 && d->d_wave_state) {
+            int k = d->persist_grid_intra;
+            cu264_reset_wave_state(d->d_wave_state, k, mb_h, d->stream);
+            void *intra_args[12] = {
+                &rec_y, &rec_u, &rec_v,
+                &d->d_meta, &d->d_nz_blocks, &d->d_pcm_buf,
+                &w, &mb_w, &mb_h, &cqp_off, &d->d_dpb_ptrs, &d->d_wave_state
+            };
+            g_cu264_cu.cuLaunchKernel(d->fn_dec_intra_persist, (unsigned)k, 1, 1, 32, 1, 1, 0, d->stream, intra_args, NULL);
+        } else {
+            DecDpbSlot *slot = &d->dpb[d->cur_slot];
+            int use_graph = 0;
+            if (g_cu264_cu.has_graphs && d->cap_stream) {
+                if (!slot->intra_valid || slot->intra_cqp_off != cqp_off) {
+                    if (slot->intra_graph) {
+                        g_cu264_cu.cuGraphExecDestroy(slot->intra_graph);
+                        slot->intra_graph = NULL;
+                        slot->intra_valid = 0;
                     }
-                    if (g_cu264_cu.cuStreamEndCapture(d->cap_stream, &g) == 0 && g) {
-                        if (g_cu264_cu.cuGraphInstantiate_v2(&slot->intra_graph, g, NULL, NULL, 0) == 0 && slot->intra_graph) {
-                            slot->intra_valid = 1;
-                            slot->intra_cqp_off = cqp_off;
+                    CUgraph g = NULL;
+                    if (g_cu264_cu.cuStreamBeginCapture_v2(d->cap_stream, CU264_STREAM_CAPTURE_THREAD_LOCAL) == 0) {
+                        int max_intra_step = (mb_w - 1) + 2 * (mb_h - 1);
+                        for (int step = 0; step <= max_intra_step; step++) {
+                            int y_min = step - (mb_w - 1);
+                            int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
+                            int max_my = (step >> 1);
+                            if (max_my >= mb_h) max_my = mb_h - 1;
+                            int cnt = max_my - min_my + 1;
+                            if (cnt <= 0) continue;
+                            void *intra_args[12] = {
+                                &rec_y, &rec_u, &rec_v,
+                                &d->d_meta, &d->d_nz_blocks, &d->d_pcm_buf,
+                                &w, &mb_w, &mb_h, &step, &cqp_off, &d->d_dpb_ptrs
+                            };
+                            g_cu264_cu.cuLaunchKernel(d->fn_dec_intra, (unsigned)cnt, 1, 1, 32, 1, 1, 0, d->cap_stream, intra_args, NULL);
                         }
-                        g_cu264_cu.cuGraphDestroy(g);
+                        if (g_cu264_cu.cuStreamEndCapture(d->cap_stream, &g) == 0 && g) {
+                            if (g_cu264_cu.cuGraphInstantiate_v2(&slot->intra_graph, g, NULL, NULL, 0) == 0 && slot->intra_graph) {
+                                slot->intra_valid = 1;
+                                slot->intra_cqp_off = cqp_off;
+                            }
+                            g_cu264_cu.cuGraphDestroy(g);
+                        }
                     }
                 }
+                if (slot->intra_valid && slot->intra_graph) {
+                    g_cu264_cu.cuGraphLaunch(slot->intra_graph, d->stream);
+                    use_graph = 1;
+                }
             }
-            if (slot->intra_valid && slot->intra_graph) {
-                g_cu264_cu.cuGraphLaunch(slot->intra_graph, d->stream);
-                use_graph = 1;
-            }
-        }
-        if (!use_graph) {
-            int max_intra_step = (mb_w - 1) + 2 * (mb_h - 1);
-            for (int step = 0; step <= max_intra_step; step++) {
-                int y_min = step - (mb_w - 1);
-                int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
-                int max_my = (step >> 1);
-                if (max_my >= mb_h) max_my = mb_h - 1;
-                int cnt = max_my - min_my + 1;
-                if (cnt <= 0) continue;
-                void *intra_args[12] = {
-                    &rec_y, &rec_u, &rec_v,
-                    &d->d_meta, &d->d_nz_blocks, &d->d_pcm_buf,
-                    &w, &mb_w, &mb_h, &step, &cqp_off, &d->d_dpb_ptrs
-                };
-                g_cu264_cu.cuLaunchKernel(d->fn_dec_intra, (unsigned)cnt, 1, 1, 32, 1, 1, 0, d->stream, intra_args, NULL);
+            if (!use_graph) {
+                int max_intra_step = (mb_w - 1) + 2 * (mb_h - 1);
+                for (int step = 0; step <= max_intra_step; step++) {
+                    int y_min = step - (mb_w - 1);
+                    int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
+                    int max_my = (step >> 1);
+                    if (max_my >= mb_h) max_my = mb_h - 1;
+                    int cnt = max_my - min_my + 1;
+                    if (cnt <= 0) continue;
+                    void *intra_args[12] = {
+                        &rec_y, &rec_u, &rec_v,
+                        &d->d_meta, &d->d_nz_blocks, &d->d_pcm_buf,
+                        &w, &mb_w, &mb_h, &step, &cqp_off, &d->d_dpb_ptrs
+                    };
+                    g_cu264_cu.cuLaunchKernel(d->fn_dec_intra, (unsigned)cnt, 1, 1, 32, 1, 1, 0, d->stream, intra_args, NULL);
+                }
             }
         }
     }
 
     if (disable_deblock != 1) {
-        DecDpbSlot *slot = &d->dpb[d->cur_slot];
-        int use_graph = 0;
-        if (g_cu264_cu.has_graphs && d->cap_stream) {
-            if (!slot->db_valid || slot->db_alpha_off != alpha_off ||
-                slot->db_beta_off != beta_off || slot->db_cqp_off != cqp_off) {
-                if (slot->deblock_graph) {
-                    g_cu264_cu.cuGraphExecDestroy(slot->deblock_graph);
-                    slot->deblock_graph = NULL;
-                    slot->db_valid = 0;
-                }
-                CUgraph gd = NULL;
-                if (g_cu264_cu.cuStreamBeginCapture_v2(d->cap_stream, CU264_STREAM_CAPTURE_THREAD_LOCAL) == 0) {
-                    int max_step = (mb_w - 1) + 2 * (mb_h - 1);
-                    for (int step = 0; step <= max_step; step++) {
-                        int y_min = step - (mb_w - 1);
-                        int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
-                        int max_my = (step >> 1);
-                        if (max_my >= mb_h) max_my = mb_h - 1;
-                        int cnt = max_my - min_my + 1;
-                        if (cnt <= 0) continue;
-                        void *db_args[12] = {
-                            &rec_y, &rec_u, &rec_v, &d->d_meta,
-                            &w, &mb_w, &mb_h, &step, &alpha_off, &beta_off, &cqp_off, &d->d_dpb_ptrs
-                        };
-                        g_cu264_cu.cuLaunchKernel(d->fn_deblock, (unsigned)cnt, 1, 1, 32, 1, 1, 0, d->cap_stream, db_args, NULL);
+        if (d->persist_grid_deblock > 0 && d->d_wave_state) {
+            int k = d->persist_grid_deblock;
+            cu264_reset_wave_state(d->d_wave_state, k, mb_h, d->stream);
+            void *db_args[12] = {
+                &rec_y, &rec_u, &rec_v, &d->d_meta,
+                &w, &mb_w, &mb_h, &alpha_off, &beta_off, &cqp_off, &d->d_dpb_ptrs, &d->d_wave_state
+            };
+            g_cu264_cu.cuLaunchKernel(d->fn_deblock_persist, (unsigned)k, 1, 1, 32, 1, 1, 0, d->stream, db_args, NULL);
+        } else {
+            DecDpbSlot *slot = &d->dpb[d->cur_slot];
+            int use_graph = 0;
+            if (g_cu264_cu.has_graphs && d->cap_stream) {
+                if (!slot->db_valid || slot->db_alpha_off != alpha_off ||
+                    slot->db_beta_off != beta_off || slot->db_cqp_off != cqp_off) {
+                    if (slot->deblock_graph) {
+                        g_cu264_cu.cuGraphExecDestroy(slot->deblock_graph);
+                        slot->deblock_graph = NULL;
+                        slot->db_valid = 0;
                     }
-                    if (g_cu264_cu.cuStreamEndCapture(d->cap_stream, &gd) == 0 && gd) {
-                        if (g_cu264_cu.cuGraphInstantiate_v2(&slot->deblock_graph, gd, NULL, NULL, 0) == 0 && slot->deblock_graph) {
-                            slot->db_valid = 1;
-                            slot->db_alpha_off = alpha_off;
-                            slot->db_beta_off = beta_off;
-                            slot->db_cqp_off = cqp_off;
+                    CUgraph gd = NULL;
+                    if (g_cu264_cu.cuStreamBeginCapture_v2(d->cap_stream, CU264_STREAM_CAPTURE_THREAD_LOCAL) == 0) {
+                        int max_step = (mb_w - 1) + 2 * (mb_h - 1);
+                        for (int step = 0; step <= max_step; step++) {
+                            int y_min = step - (mb_w - 1);
+                            int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
+                            int max_my = (step >> 1);
+                            if (max_my >= mb_h) max_my = mb_h - 1;
+                            int cnt = max_my - min_my + 1;
+                            if (cnt <= 0) continue;
+                            void *db_args[12] = {
+                                &rec_y, &rec_u, &rec_v, &d->d_meta,
+                                &w, &mb_w, &mb_h, &step, &alpha_off, &beta_off, &cqp_off, &d->d_dpb_ptrs
+                            };
+                            g_cu264_cu.cuLaunchKernel(d->fn_deblock, (unsigned)cnt, 1, 1, 32, 1, 1, 0, d->cap_stream, db_args, NULL);
                         }
-                        g_cu264_cu.cuGraphDestroy(gd);
+                        if (g_cu264_cu.cuStreamEndCapture(d->cap_stream, &gd) == 0 && gd) {
+                            if (g_cu264_cu.cuGraphInstantiate_v2(&slot->deblock_graph, gd, NULL, NULL, 0) == 0 && slot->deblock_graph) {
+                                slot->db_valid = 1;
+                                slot->db_alpha_off = alpha_off;
+                                slot->db_beta_off = beta_off;
+                                slot->db_cqp_off = cqp_off;
+                            }
+                            g_cu264_cu.cuGraphDestroy(gd);
+                        }
                     }
                 }
+                if (slot->db_valid && slot->deblock_graph) {
+                    g_cu264_cu.cuGraphLaunch(slot->deblock_graph, d->stream);
+                    use_graph = 1;
+                }
             }
-            if (slot->db_valid && slot->deblock_graph) {
-                g_cu264_cu.cuGraphLaunch(slot->deblock_graph, d->stream);
-                use_graph = 1;
-            }
-        }
-        if (!use_graph) {
-            int max_step = (mb_w - 1) + 2 * (mb_h - 1);
-            for (int step = 0; step <= max_step; step++) {
-                int y_min = step - (mb_w - 1);
-                int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
-                int max_my = (step >> 1);
-                if (max_my >= mb_h) max_my = mb_h - 1;
-                int cnt = max_my - min_my + 1;
-                if (cnt <= 0) continue;
-                void *db_args[12] = {
-                    &rec_y, &rec_u, &rec_v, &d->d_meta,
-                    &w, &mb_w, &mb_h, &step, &alpha_off, &beta_off, &cqp_off, &d->d_dpb_ptrs
-                };
-                g_cu264_cu.cuLaunchKernel(d->fn_deblock, (unsigned)cnt, 1, 1, 32, 1, 1, 0, d->stream, db_args, NULL);
+            if (!use_graph) {
+                int max_step = (mb_w - 1) + 2 * (mb_h - 1);
+                for (int step = 0; step <= max_step; step++) {
+                    int y_min = step - (mb_w - 1);
+                    int min_my = (y_min > 0) ? ((y_min + 1) >> 1) : 0;
+                    int max_my = (step >> 1);
+                    if (max_my >= mb_h) max_my = mb_h - 1;
+                    int cnt = max_my - min_my + 1;
+                    if (cnt <= 0) continue;
+                    void *db_args[12] = {
+                        &rec_y, &rec_u, &rec_v, &d->d_meta,
+                        &w, &mb_w, &mb_h, &step, &alpha_off, &beta_off, &cqp_off, &d->d_dpb_ptrs
+                    };
+                    g_cu264_cu.cuLaunchKernel(d->fn_deblock, (unsigned)cnt, 1, 1, 32, 1, 1, 0, d->stream, db_args, NULL);
+                }
             }
         }
     }
@@ -3632,7 +3663,9 @@ void *cu264_dec_create_device(int device_id) {
     if (g_cu264_cu.cuModuleLoadData(&d->cu_mod, cu264_get_ptx()) != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_dec_inter, d->cu_mod, "k_dec_inter_mb") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_dec_intra, d->cu_mod, "k_dec_intra_diag") != 0) goto fail;
+    if (g_cu264_cu.cuModuleGetFunction(&d->fn_dec_intra_persist, d->cu_mod, "k_dec_intra_persistent") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_deblock, d->cu_mod, "k_deblock_dec_diag") != 0) goto fail;
+    if (g_cu264_cu.cuModuleGetFunction(&d->fn_deblock_persist, d->cu_mod, "k_deblock_dec_persistent") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_pack_nv12, d->cu_mod, "k_pack_nv12") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&d->fn_stage_yuv, d->cu_mod, "k_enc_stage_yuv") != 0) goto fail;
     if (g_cu264_cu.cuStreamCreate(&d->stream, 0) != 0) goto fail;

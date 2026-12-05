@@ -4,7 +4,7 @@
 
 ---
 
-## Pipeline Overview (22 CUDA Kernels)
+## Pipeline Overview (24 CUDA Kernels)
 
 ```text
   Host NV12/YUV420p ──► [Pinned Staging] ─┐
@@ -26,15 +26,15 @@
                               CPU 64-bit SWAR CAVLC or Main/High CABAC Pack ──► .h264 (overlapped with GPU deblocking)
 
   .h264 AU  ──► CPU RBSP + Slice + CAVLC/CABAC Parser (I/P/B, POC 0/1/2 Reorder + Flush)
-            └──► CUDA Compute (sm_50 PTX via Per-DPB CUDA Graphs)
-                 ├── k_dec_inter_mb     (Multi-ref DPB, L0+L1 bi-pred + weights, 4x4/8x8 IDCT, Qpel MC)
-                 ├── k_dec_intra_diag   (Skewed wavefront I_16x16 + 9 I_4x4/I_8x8 modes + I_PCM)
-                 ├── k_deblock_dec_diag (Skewed wavefront 32T/MB ITU-T Sec. 8.7 filter, 4x4/8x8 edges)
-                 └── k_pack_nv12        (Host output: planar YUV420p -> cropped tight NV12)
+            └──► CUDA Compute (sm_50 PTX via Persistent Wavefronts, Primary Context)
+                 ├── k_dec_inter_mb           (Multi-ref DPB, L0+L1 bi-pred + weights, 4x4/8x8 IDCT, Qpel MC)
+                 ├── k_dec_intra_persistent   (Row-stealing persistent I_16x16 + 9 I_4x4/I_8x8 modes + I_PCM)
+                 ├── k_deblock_dec_persistent (Persistent 32T/MB ITU-T Sec. 8.7 filter, 4x4/8x8 edges; *_diag fallbacks kept)
+                 └── k_pack_nv12              (Host output: planar YUV420p -> cropped tight NV12)
 ```
 
 ### Persistent Row-Wavefront Kernels + Asymmetric Overlap
-Both intra `I_4x4` (top-right neighbor prediction) and ITU-T Sec. 8.7 in-loop deblocking carry skewed dependencies along `step = mb_x + 2 * mb_y`. For the encoder, `k_iframe_persistent`, `k_iframe_i16_persistent`, `k_p_intra_persistent`, and `k_deblock_enc_persistent` replace 168–254 diagonal grid launches with a **single occupancy-sized persistent kernel launch** (`row_prog` / `row_next` atomic fence + volatile cross-SM neighbor reads), while `cuStreamWaitEvent(d2h_stream, ev_enc_done)` lets PCIe coefficient downloads and CPU 64-bit SWAR CAVLC packing execute concurrently with GPU in-loop deblocking. Decoder passes retain per-DPB cached `CUgraphExec` diagonal launches.
+Both intra `I_4x4`/`I_8x8` (top-right neighbor prediction) and ITU-T Sec. 8.7 in-loop deblocking carry skewed dependencies along `step = mb_x + 2 * mb_y`. Both the encoder (`k_iframe_persistent`, `k_iframe_i16_persistent`, `k_iframe_high*_persistent`, `k_p_intra*_persistent`, `k_deblock_enc_persistent`) and decoder (`k_dec_intra_persistent`, `k_deblock_dec_persistent`) replace 168–254 diagonal grid launches (including per-DPB `CUgraphExec` captures) with a **single occupancy-sized persistent kernel launch** (`row_prog` / `row_next` atomic fence + volatile cross-SM neighbor reads, keeping `*_diag` + CUDA Graph fallbacks), while encoder `cuStreamWaitEvent(d2h_stream, ev_enc_done)` lets PCIe coefficient downloads and CPU CAVLC/CABAC packing execute concurrently with GPU in-loop deblocking.
 
 ---
 

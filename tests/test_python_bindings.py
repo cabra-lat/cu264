@@ -368,6 +368,19 @@ def test_zero_copy_gpu_cuda_array_and_dlpack():
     print("[PASS] py_zero_copy_gpu: __cuda_array_interface__ + __dlpack__ + GPU-to-GPU transcode")
 
 
+def test_dynamic_resolution_switch():
+    with cu264.Decoder() as dec:
+        for w, h, prof in [(640, 360, "high"), (1280, 720, "high"), (640, 360, "baseline")]:
+            with cu264.Encoder(w, h, fps=30, bitrate_kbps=3500, preset="superfast", profile=prof) as enc:
+                uv = np.full((h // 2, w), 128, dtype=np.uint8)
+                for i in range(4):
+                    y = np.full((h, w), (50 + i * 20) & 0xFF, dtype=np.uint8)
+                    bs, _ = enc.encode_nv12(y, uv, force_idr=(i == 0))
+                    fr = dec.decode_au(bs)
+                    assert fr is not None and fr.width == w and fr.height == h
+    print("[PASS] py_dynamic_resolution_switch: 640x360 -> 1280x720 -> 640x360 decoder realloc cleanly passed")
+
+
 def main():
     if os.environ.get("CU264_CPU_ONLY") == "1" or "--cpu-only" in sys.argv:
         test_api_validation()
@@ -379,6 +392,7 @@ def main():
     test_high_profile_cabac_roundtrip()
     test_zero_copy_gpu_cuda_array_and_dlpack()
     test_high_profile_bframe_reorder_flush()
+    test_dynamic_resolution_switch()
     print("[ALL PASS] cu264 Python bindings verified cleanly!")
 
 

@@ -1576,8 +1576,7 @@ static void launch_iframe_wavefront_raw(
     int w = c->width, h = c->height, mb_w = c->mb_w, mb_h = c->mb_h;
     if (only_marked_intra && c->persist_grid_pintra > 0 && c->d_wave_state) {
         int k = c->persist_grid_pintra;
-        g_cu264_cu.cuMemsetD32Async(c->d_wave_state, (uint32_t)k, 1, strm);
-        g_cu264_cu.cuMemsetD32Async(c->d_wave_state + 4, 0u, (size_t)mb_h, strm);
+        cu264_reset_wave_state(c->d_wave_state, k, mb_h, strm);
         void *args[14] = {
             &src_y, &src_uv,
             &rec_y, &rec_u, &rec_v,
@@ -1592,8 +1591,7 @@ static void launch_iframe_wavefront_raw(
         int k = use_i16 ? c->persist_grid_iframe_i16 : c->persist_grid_iframe;
         CUfunction fn = use_i16 ? c->fn_iframe_i16_persist : c->fn_iframe_persist;
         if (k > 0 && fn) {
-            g_cu264_cu.cuMemsetD32Async(c->d_wave_state, (uint32_t)k, 1, strm);
-            g_cu264_cu.cuMemsetD32Async(c->d_wave_state + 4, 0u, (size_t)mb_h, strm);
+            cu264_reset_wave_state(c->d_wave_state, k, mb_h, strm);
             void *args[14] = {
                 &src_y, &src_uv,
                 &rec_y, &rec_u, &rec_v,
@@ -1652,8 +1650,7 @@ static void launch_enc_deblock_raw(
     int w = c->width, mb_w = c->mb_w, mb_h = c->mb_h;
     if (c->persist_grid_deblock > 0 && c->d_wave_state) {
         int k = c->persist_grid_deblock;
-        g_cu264_cu.cuMemsetD32Async(c->d_wave_state, (uint32_t)k, 1, strm);
-        g_cu264_cu.cuMemsetD32Async(c->d_wave_state + 4, 0u, (size_t)mb_h, strm);
+        cu264_reset_wave_state(c->d_wave_state, k, mb_h, strm);
         void *args[9] = {
             &rec_y, &rec_u, &rec_v,
             &meta_ptr, &w, &mb_w, &mb_h, &c->d_eff_qp, &c->d_wave_state
@@ -1903,20 +1900,6 @@ static int enc_compute_me_flags(const Cu264EncCtx *c) {
     return flags;
 }
 
-static int compute_persistent_grid(CUdevice dev, CUfunction fn, int mb_h) {
-    if (mb_h <= 0 || !fn || !g_cu264_cu.cuDeviceGetAttribute ||
-        !g_cu264_cu.cuOccupancyMaxActiveBlocksPerMultiprocessor) {
-        return 0;
-    }
-    int sm_count = 0, occ_sm = 0;
-    if (g_cu264_cu.cuDeviceGetAttribute(&sm_count, 16, dev) != 0 || sm_count <= 0) return 0;
-    if (g_cu264_cu.cuOccupancyMaxActiveBlocksPerMultiprocessor(&occ_sm, fn, 32, 0) != 0 || occ_sm <= 0) return 0;
-    int total_cap = sm_count * occ_sm;
-    int safe_cap = (total_cap > 4) ? (total_cap - 2) : total_cap;
-    int k = (mb_h < safe_cap) ? mb_h : safe_cap;
-    return (k >= 1) ? k : 1;
-}
-
 void *cu264_enc_create(const Cu264EncConfig *cfg) {
     if (!cfg || cfg->width <= 0 || cfg->height <= 0) return NULL;
     if (cfg->profile != CU264_PROFILE_BASELINE && cfg->profile != CU264_PROFILE_MAIN &&
@@ -1978,10 +1961,10 @@ void *cu264_enc_create(const Cu264EncConfig *cfg) {
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_deblock_persist, c->cu_mod, "k_deblock_enc_persistent") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_stage_yuv, c->cu_mod, "k_enc_stage_yuv") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_stage_rgb, c->cu_mod, "k_enc_stage_rgb32") != 0) goto fail;
-    c->persist_grid_iframe = compute_persistent_grid(c->cu_dev, c->fn_iframe_persist, c->mb_h);
-    c->persist_grid_iframe_i16 = compute_persistent_grid(c->cu_dev, c->fn_iframe_i16_persist, c->mb_h);
-    c->persist_grid_pintra = compute_persistent_grid(c->cu_dev, c->fn_pintra_persist, c->mb_h);
-    c->persist_grid_deblock = compute_persistent_grid(c->cu_dev, c->fn_deblock_persist, c->mb_h);
+    c->persist_grid_iframe = cu264_compute_persistent_grid(c->cu_dev, c->fn_iframe_persist, c->mb_h);
+    c->persist_grid_iframe_i16 = cu264_compute_persistent_grid(c->cu_dev, c->fn_iframe_i16_persist, c->mb_h);
+    c->persist_grid_pintra = cu264_compute_persistent_grid(c->cu_dev, c->fn_pintra_persist, c->mb_h);
+    c->persist_grid_deblock = cu264_compute_persistent_grid(c->cu_dev, c->fn_deblock_persist, c->mb_h);
     if (g_cu264_cu.cuStreamCreate(&c->stream, 0) != 0) goto fail;
     if (g_cu264_cu.cuStreamCreate(&c->d2h_stream, CU264_STREAM_NON_BLOCKING) != 0) c->d2h_stream = NULL;
     if (g_cu264_cu.has_events) {

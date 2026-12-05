@@ -64,6 +64,6 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Releas
 | [**Python Bindings & GPU Zero-Copy**](docs/python-bindings.md) | NumPy host API, PyTorch `__dlpack__`, CuPy `__cuda_array_interface__`, GPU-to-GPU transcoding |
 | [**Multimedia Plugins**](docs/plugins.md) | OBS Studio (`cu264_h264`), GStreamer (`cu264enc`/`cu264dec`), FFmpeg `libavcodec` C bridge |
 | [**C API & Zero-Copy Reference**](docs/c-api-and-zero-copy.md) | [`include/cu264.h`](include/cu264.h), `Cu264DevInput` / `Cu264DecDevFrame`, CMake/MSVC/pkg-config |
-| [**Architecture & Conformance**](docs/architecture.md) | 22 `sm_50` CUDA kernels, persistent wavefront scheduling, overlapped CAVLC/CABAC, test suite |
+| [**Architecture & Conformance**](docs/architecture.md) | 24 `sm_50` CUDA kernels, persistent enc/dec wavefront scheduling, overlapped CAVLC/CABAC, test suite |
 
-See [`ROADMAP.md`](ROADMAP.md) for H.264 profile status (Baseline/Main/Constrained High encode + Baseline/Main/High I/P/B decode shipped; persistent decoder wavefronts & zero-copy plugin ingest next), [`CONTRIBUTING.md`](CONTRIBUTING.md) to contribute, and [`LICENSE`](LICENSE) (**GPL-2.0-or-later**).
+See [`ROADMAP.md`](ROADMAP.md) for H.264 profile status (Baseline/Main/Constrained High encode + Baseline/Main/High I/P/B persistent-wavefront decode shipped; zero-copy plugin texture ingest next), [`CONTRIBUTING.md`](CONTRIBUTING.md) to contribute, and [`LICENSE`](LICENSE) (**GPL-2.0-or-later**).
