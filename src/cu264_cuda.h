@@ -73,12 +73,93 @@ typedef struct CUevent_st *CUevent;
 typedef struct CUgraph_st *CUgraph;
 typedef struct CUgraphExec_st *CUgraphExec;
 typedef struct CUgraphNode_st *CUgraphNode;
+typedef struct CUarray_st *CUarray;
+typedef struct CUmipmappedArray_st *CUmipmappedArray;
+typedef struct CUgraphicsResource_st *CUgraphicsResource;
+typedef struct CUextMemory_st *CUexternalMemory;
 typedef uint64_t CUdeviceptr;
 
 #define CU264_CTX_BLOCKING_SYNC          0x04u
 #define CU264_STREAM_NON_BLOCKING        0x01u
 #define CU264_EVENT_DISABLE_TIMING       0x02u
 #define CU264_STREAM_CAPTURE_THREAD_LOCAL 0x01u
+
+#define CU264_MEMTYPE_HOST               1u
+#define CU264_MEMTYPE_DEVICE             2u
+#define CU264_MEMTYPE_ARRAY              3u
+#define CU264_MEMTYPE_UNIFIED            4u
+
+#define CU264_AD_FORMAT_UNSIGNED_INT8    0x01u
+#define CU264_AD_FORMAT_NV12             0xb0u
+
+#define CU264_GRAPHICS_REGISTER_READ_ONLY 0x01u
+#define CU264_GRAPHICS_MAP_READ_ONLY      0x01u
+#define CU264_GL_DEVICE_LIST_ALL          0x01u
+#define CU264_EXTMEM_DEDICATED            0x01u
+
+#define CU264_EXTMEM_HANDLE_OPAQUE_FD        1u
+#define CU264_EXTMEM_HANDLE_OPAQUE_WIN32     2u
+#define CU264_EXTMEM_HANDLE_OPAQUE_WIN32_KMT 3u
+#define CU264_EXTMEM_HANDLE_D3D11_RES        6u
+#define CU264_EXTMEM_HANDLE_D3D11_KMT        7u
+#define CU264_EXTMEM_HANDLE_DMABUF_FD        9u
+
+typedef struct {
+    size_t srcXInBytes;
+    size_t srcY;
+    unsigned int srcMemoryType;
+    const void *srcHost;
+    CUdeviceptr srcDevice;
+    CUarray srcArray;
+    size_t srcPitch;
+    size_t dstXInBytes;
+    size_t dstY;
+    unsigned int dstMemoryType;
+    void *dstHost;
+    CUdeviceptr dstDevice;
+    CUarray dstArray;
+    size_t dstPitch;
+    size_t WidthInBytes;
+    size_t Height;
+} Cu264CudaMemcpy2D;
+
+typedef struct {
+    size_t Width;
+    size_t Height;
+    size_t Depth;
+    unsigned int Format;
+    unsigned int NumChannels;
+    unsigned int Flags;
+} Cu264CudaArray3DDesc;
+
+typedef struct {
+    unsigned int type;
+    union {
+        int fd;
+        struct {
+            void *handle;
+            const void *name;
+        } win32;
+        const void *nvSciBufObject;
+    } handle;
+    unsigned long long size;
+    unsigned int flags;
+    unsigned int reserved[16];
+} Cu264CudaExtMemHandleDesc;
+
+typedef struct {
+    unsigned long long offset;
+    unsigned long long size;
+    unsigned int flags;
+    unsigned int reserved[16];
+} Cu264CudaExtMemBufDesc;
+
+typedef struct {
+    unsigned long long offset;
+    Cu264CudaArray3DDesc arrayDesc;
+    unsigned int numLevels;
+    unsigned int reserved[16];
+} Cu264CudaExtMemMipmapDesc;
 
 /* k_pframe_me me_flags bitmask (must match cu264_kernels.cu) */
 #define CU264_MEF_HALFPEL    (1 << 0)
@@ -135,6 +216,26 @@ typedef CUresult (CU264_CUDAAPI *pfn_cuDevicePrimaryCtxRelease)(CUdevice);
 typedef CUresult (CU264_CUDAAPI *pfn_cuDevicePrimaryCtxSetFlags)(CUdevice, unsigned int);
 typedef CUresult (CU264_CUDAAPI *pfn_cuDeviceGetAttribute)(int *, int, CUdevice);
 typedef CUresult (CU264_CUDAAPI *pfn_cuOccupancyMaxActiveBlocksPerMultiprocessor)(int *, CUfunction, int, size_t);
+typedef CUresult (CU264_CUDAAPI *pfn_cuCtxPushCurrent)(CUcontext);
+typedef CUresult (CU264_CUDAAPI *pfn_cuCtxPopCurrent)(CUcontext *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGLGetDevices)(unsigned int *, CUdevice *, unsigned int, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphicsGLRegisterImage)(CUgraphicsResource *, unsigned int, unsigned int, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphicsGLRegisterBuffer)(CUgraphicsResource *, unsigned int, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphicsUnregisterResource)(CUgraphicsResource);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphicsMapResources)(unsigned int, CUgraphicsResource *, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphicsUnmapResources)(unsigned int, CUgraphicsResource *, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphicsSubResourceGetMappedArray)(CUarray *, CUgraphicsResource, unsigned int, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphicsResourceGetMappedPointer)(CUdeviceptr *, size_t *, CUgraphicsResource);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMemcpy2DAsync)(const Cu264CudaMemcpy2D *, CUstream);
+typedef CUresult (CU264_CUDAAPI *pfn_cuImportExternalMemory)(CUexternalMemory *, const Cu264CudaExtMemHandleDesc *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDestroyExternalMemory)(CUexternalMemory);
+typedef CUresult (CU264_CUDAAPI *pfn_cuExternalMemoryGetMappedBuffer)(CUdeviceptr *, CUexternalMemory, const Cu264CudaExtMemBufDesc *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuExternalMemoryGetMappedMipmappedArray)(CUmipmappedArray *, CUexternalMemory, const Cu264CudaExtMemMipmapDesc *);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMipmappedArrayGetLevel)(CUarray *, CUmipmappedArray, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuMipmappedArrayDestroy)(CUmipmappedArray);
+typedef CUresult (CU264_CUDAAPI *pfn_cuArrayGetPlane)(CUarray *, CUarray, unsigned int);
+typedef CUresult (CU264_CUDAAPI *pfn_cuDeviceGetLuid)(char *, unsigned int *, CUdevice);
+typedef CUresult (CU264_CUDAAPI *pfn_cuGraphicsD3D11RegisterResource)(CUgraphicsResource *, void *, unsigned int);
 
 typedef struct {
     void *so;
@@ -142,6 +243,9 @@ typedef struct {
     int has_graphs;
     int has_events;
     int has_primary_ctx;
+    int has_gl_interop;
+    int has_ext_mem;
+    int has_ext_mipmap;
     pfn_cuInit cuInit;
     pfn_cuDeviceGetCount cuDeviceGetCount;
     pfn_cuDeviceGet cuDeviceGet;
@@ -181,6 +285,26 @@ typedef struct {
     pfn_cuDevicePrimaryCtxSetFlags cuDevicePrimaryCtxSetFlags_v2;
     pfn_cuDeviceGetAttribute cuDeviceGetAttribute;
     pfn_cuOccupancyMaxActiveBlocksPerMultiprocessor cuOccupancyMaxActiveBlocksPerMultiprocessor;
+    pfn_cuCtxPushCurrent cuCtxPushCurrent_v2;
+    pfn_cuCtxPopCurrent cuCtxPopCurrent_v2;
+    pfn_cuGLGetDevices cuGLGetDevices_v2;
+    pfn_cuGraphicsGLRegisterImage cuGraphicsGLRegisterImage;
+    pfn_cuGraphicsGLRegisterBuffer cuGraphicsGLRegisterBuffer;
+    pfn_cuGraphicsUnregisterResource cuGraphicsUnregisterResource;
+    pfn_cuGraphicsMapResources cuGraphicsMapResources;
+    pfn_cuGraphicsUnmapResources cuGraphicsUnmapResources;
+    pfn_cuGraphicsSubResourceGetMappedArray cuGraphicsSubResourceGetMappedArray;
+    pfn_cuGraphicsResourceGetMappedPointer cuGraphicsResourceGetMappedPointer_v2;
+    pfn_cuMemcpy2DAsync cuMemcpy2DAsync_v2;
+    pfn_cuImportExternalMemory cuImportExternalMemory;
+    pfn_cuDestroyExternalMemory cuDestroyExternalMemory;
+    pfn_cuExternalMemoryGetMappedBuffer cuExternalMemoryGetMappedBuffer;
+    pfn_cuExternalMemoryGetMappedMipmappedArray cuExternalMemoryGetMappedMipmappedArray;
+    pfn_cuMipmappedArrayGetLevel cuMipmappedArrayGetLevel;
+    pfn_cuMipmappedArrayDestroy cuMipmappedArrayDestroy;
+    pfn_cuArrayGetPlane cuArrayGetPlane;
+    pfn_cuDeviceGetLuid cuDeviceGetLuid;
+    pfn_cuGraphicsD3D11RegisterResource cuGraphicsD3D11RegisterResource;
 } Cu264CudaApi;
 
 extern Cu264CudaApi g_cu264_cu;

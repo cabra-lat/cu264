@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "cu264.h"
 #include "cu264_cuda.h"
@@ -400,6 +403,7 @@ typedef struct {
     CUfunction fn_deblock_persist;
     CUfunction fn_stage_yuv;
     CUfunction fn_stage_rgb;
+    CUfunction fn_pad_nv12;
 
     int        persist_grid_iframe;
     int        persist_grid_iframe_i16;
@@ -440,6 +444,29 @@ typedef struct {
     uint16_t *cabac_cbp;
     uint8_t (*cabac_mvd)[2];
     uint8_t  *cabac_t8x8;
+
+    /* Zero-copy graphics/external memory staging state */
+    CUdeviceptr d_stage_tmp;
+    size_t      stage_tmp_cap;
+    struct {
+        int      used;
+        int      kind;     /* 0=GL image, 1=GL buffer, 2=D3D11 resource */
+        uint32_t id;
+        int      target;
+        void    *ptr;
+        CUgraphicsResource res;
+    } gfx_cache[64];
+    int gfx_cache_next;
+    struct {
+        int               used;
+        uint64_t          handle_val;
+        int               is_nt;
+        CUexternalMemory  ext_mem;
+        CUmipmappedArray  mipmap;
+        CUarray           arr_y;
+        CUarray           arr_uv;
+    } d3d_ext_cache[32];
+    int d3d_ext_next;
 } Cu264EncCtx;
 
 static uint8_t select_h264_level_idc(int mb_w, int mb_h, int fps, int bitrate_kbps) {
@@ -1961,6 +1988,7 @@ void *cu264_enc_create(const Cu264EncConfig *cfg) {
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_deblock_persist, c->cu_mod, "k_deblock_enc_persistent") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_stage_yuv, c->cu_mod, "k_enc_stage_yuv") != 0) goto fail;
     if (g_cu264_cu.cuModuleGetFunction(&c->fn_stage_rgb, c->cu_mod, "k_enc_stage_rgb32") != 0) goto fail;
+    if (g_cu264_cu.cuModuleGetFunction(&c->fn_pad_nv12, c->cu_mod, "k_enc_pad_nv12") != 0) goto fail;
     c->persist_grid_iframe = cu264_compute_persistent_grid(c->cu_dev, c->fn_iframe_persist, c->mb_h);
     c->persist_grid_iframe_i16 = cu264_compute_persistent_grid(c->cu_dev, c->fn_iframe_i16_persist, c->mb_h);
     c->persist_grid_pintra = cu264_compute_persistent_grid(c->cu_dev, c->fn_pintra_persist, c->mb_h);
@@ -2275,6 +2303,234 @@ static int enc_submit_staged_frame(
     return enc_submit_gpu_frame(c, c->d_src_y, c->d_src_uv, t0, force_idr, out_buf, out_stats);
 }
 
+static int enc_ctx_push(Cu264EncCtx *c) {
+    if (g_cu264_cu.cuCtxPushCurrent_v2 && g_cu264_cu.cuCtxPopCurrent_v2) {
+        return (g_cu264_cu.cuCtxPushCurrent_v2(c->cu_ctx) == 0) ? 0 : -1;
+    }
+    return (g_cu264_cu.cuCtxSetCurrent(c->cu_ctx) == 0) ? 0 : -1;
+}
+
+static void enc_ctx_pop(void) {
+    if (g_cu264_cu.cuCtxPopCurrent_v2) {
+        CUcontext popped = NULL;
+        (void)g_cu264_cu.cuCtxPopCurrent_v2(&popped);
+    }
+}
+
+static int enc_ensure_stage_tmp(Cu264EncCtx *c, size_t need_bytes) {
+    if (c->d_stage_tmp && c->stage_tmp_cap >= need_bytes) return 0;
+    if (c->d_stage_tmp) {
+        g_cu264_cu.cuStreamSynchronize(c->stream);
+        g_cu264_cu.cuMemFree_v2(c->d_stage_tmp);
+        c->d_stage_tmp = 0;
+        c->stage_tmp_cap = 0;
+    }
+    if (g_cu264_cu.cuMemAlloc_v2(&c->d_stage_tmp, need_bytes) != 0) return -1;
+    c->stage_tmp_cap = need_bytes;
+    return 0;
+}
+
+static int enc_launch_pad_nv12(Cu264EncCtx *c) {
+    int orig_w = c->orig_w, orig_h = c->orig_h;
+    int coded_w = c->width, coded_h = c->height;
+    if (orig_w == coded_w && orig_h == coded_h) return 0;
+    int cw = coded_w >> 1, ch = coded_h >> 1;
+    void *args[6] = { &c->d_src_y, &c->d_src_uv, &orig_w, &orig_h, &coded_w, &coded_h };
+    return (g_cu264_cu.cuLaunchKernel(
+                c->fn_pad_nv12, (unsigned)((cw + 15) >> 4), (unsigned)((ch + 15) >> 4), 1,
+                16, 16, 1, 0, c->stream, args, NULL) == 0) ? 0 : -1;
+}
+
+static int enc_copy_nv12_arrays_to_src(Cu264EncCtx *c, CUarray arr_y, CUarray arr_uv) {
+    int orig_w = c->orig_w, orig_h = c->orig_h;
+    size_t ow_c = (size_t)((orig_w + 1) >> 1);
+    size_t oh_c = (size_t)((orig_h + 1) >> 1);
+
+    Cu264CudaMemcpy2D cp_y;
+    memset(&cp_y, 0, sizeof(cp_y));
+    cp_y.srcMemoryType = CU264_MEMTYPE_ARRAY;
+    cp_y.srcArray = arr_y;
+    cp_y.dstMemoryType = CU264_MEMTYPE_DEVICE;
+    cp_y.dstDevice = c->d_src_y;
+    cp_y.dstPitch = (size_t)c->width;
+    cp_y.WidthInBytes = (size_t)orig_w;
+    cp_y.Height = (size_t)orig_h;
+    if (g_cu264_cu.cuMemcpy2DAsync_v2(&cp_y, c->stream) != 0) return -1;
+
+    Cu264CudaMemcpy2D cp_uv;
+    memset(&cp_uv, 0, sizeof(cp_uv));
+    cp_uv.srcMemoryType = CU264_MEMTYPE_ARRAY;
+    cp_uv.srcArray = arr_uv;
+    cp_uv.dstMemoryType = CU264_MEMTYPE_DEVICE;
+    cp_uv.dstDevice = c->d_src_uv;
+    cp_uv.dstPitch = (size_t)c->width;
+    cp_uv.WidthInBytes = ow_c * 2u;
+    cp_uv.Height = oh_c;
+    if (g_cu264_cu.cuMemcpy2DAsync_v2(&cp_uv, c->stream) != 0) return -1;
+
+    return enc_launch_pad_nv12(c);
+}
+
+static int enc_stage_from_ptrs(
+    Cu264EncCtx *c,
+    CUdeviceptr p0, CUdeviceptr p1, CUdeviceptr p2,
+    int s0_in, int s1_in, int s2_in,
+    int pix_fmt
+) {
+    int orig_w = c->orig_w, orig_h = c->orig_h;
+    int coded_w = c->width, coded_h = c->height;
+    int cw = coded_w >> 1, ch = coded_h >> 1;
+
+    if (pix_fmt == CU264_FMT_NV12 || pix_fmt == CU264_FMT_YUV420P) {
+        int is_i420 = (pix_fmt == CU264_FMT_YUV420P) ? 1 : 0;
+        if (!p0 || !p1 || (is_i420 && !p2)) return -1;
+        int s0 = (s0_in > 0) ? s0_in : orig_w;
+        int s1 = (s1_in > 0) ? s1_in : (is_i420 ? ((orig_w + 1) >> 1) : s0);
+        int s2 = (s2_in > 0) ? s2_in : s1;
+        void *st_args[13] = {
+            &p0, &p1, &p2, &c->d_src_y, &c->d_src_uv,
+            &orig_w, &orig_h, &coded_w, &coded_h,
+            &s0, &s1, &s2, &is_i420
+        };
+        return (g_cu264_cu.cuLaunchKernel(
+                    c->fn_stage_yuv, (unsigned)((cw + 15) >> 4), (unsigned)((ch + 15) >> 4), 1,
+                    16, 16, 1, 0, c->stream, st_args, NULL) == 0) ? 0 : -1;
+    }
+
+    if (pix_fmt == CU264_FMT_BGRA || pix_fmt == CU264_FMT_RGBA) {
+        if (!p0) return -1;
+        int is_rgba = (pix_fmt == CU264_FMT_RGBA) ? 1 : 0;
+        int pitch = (s0_in > 0) ? s0_in : (orig_w * 4);
+        void *rgb_args[9] = {
+            &p0, &c->d_src_y, &c->d_src_uv,
+            &orig_w, &orig_h, &coded_w, &coded_h,
+            &pitch, &is_rgba
+        };
+        return (g_cu264_cu.cuLaunchKernel(
+                    c->fn_stage_rgb, (unsigned)((cw + 15) >> 4), (unsigned)((ch + 15) >> 4), 1,
+                    16, 16, 1, 0, c->stream, rgb_args, NULL) == 0) ? 0 : -1;
+    }
+
+    return -1;
+}
+
+static int enc_gfx_register(
+    Cu264EncCtx *c, int kind, uint32_t id, int target, void *ptr, CUgraphicsResource *out_res
+) {
+    CUgraphicsResource res = NULL;
+    CUresult rc = -1;
+    if (kind == 0) {
+        rc = g_cu264_cu.cuGraphicsGLRegisterImage(&res, id, (unsigned int)target, CU264_GRAPHICS_REGISTER_READ_ONLY);
+    } else if (kind == 1) {
+        rc = g_cu264_cu.cuGraphicsGLRegisterBuffer(&res, id, CU264_GRAPHICS_REGISTER_READ_ONLY);
+    } else if (kind == 2 && g_cu264_cu.cuGraphicsD3D11RegisterResource) {
+        rc = g_cu264_cu.cuGraphicsD3D11RegisterResource(&res, ptr, CU264_GRAPHICS_REGISTER_READ_ONLY);
+    }
+    if (rc != 0 || !res) return -1;
+
+    int slot = -1;
+    for (int i = 0; i < 64; i++) {
+        if (!c->gfx_cache[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = c->gfx_cache_next;
+        c->gfx_cache_next = (c->gfx_cache_next + 1) & 63;
+        if (c->gfx_cache[slot].used && c->gfx_cache[slot].res) {
+            g_cu264_cu.cuGraphicsUnregisterResource(c->gfx_cache[slot].res);
+        }
+    }
+    c->gfx_cache[slot].used = 1;
+    c->gfx_cache[slot].kind = kind;
+    c->gfx_cache[slot].id = id;
+    c->gfx_cache[slot].target = target;
+    c->gfx_cache[slot].ptr = ptr;
+    c->gfx_cache[slot].res = res;
+    *out_res = res;
+    return 0;
+}
+
+static int enc_gfx_find_slot(const Cu264EncCtx *c, int kind, uint32_t id, int target, const void *ptr) {
+    for (int i = 0; i < 64; i++) {
+        if (!c->gfx_cache[i].used || c->gfx_cache[i].kind != kind) continue;
+        if (kind == 0 && c->gfx_cache[i].id == id && c->gfx_cache[i].target == target) return i;
+        if (kind == 1 && c->gfx_cache[i].id == id) return i;
+        if (kind == 2 && c->gfx_cache[i].ptr == ptr) return i;
+    }
+    return -1;
+}
+
+static int enc_gfx_map_batch(
+    Cu264EncCtx *c, int count, int kind,
+    const uint32_t ids[3], const int targets[3], void *const ptrs[3],
+    CUgraphicsResource out_res[3]
+) {
+    int slots[3] = {-1, -1, -1};
+    int had_cached = 0;
+    for (int i = 0; i < count; i++) {
+        uint32_t id = ids ? ids[i] : 0u;
+        int tgt = targets ? targets[i] : 0;
+        void *ptr = ptrs ? ptrs[i] : NULL;
+        int s = enc_gfx_find_slot(c, kind, id, tgt, ptr);
+        if (s >= 0) {
+            slots[i] = s;
+            out_res[i] = c->gfx_cache[s].res;
+            had_cached = 1;
+        } else {
+            if (enc_gfx_register(c, kind, id, tgt, ptr, &out_res[i]) != 0) return -1;
+        }
+    }
+    if (g_cu264_cu.cuGraphicsMapResources((unsigned int)count, out_res, c->stream) == 0) return 0;
+    if (!had_cached) return -1;
+
+    /* Re-register invalidated handles once in case upstream recreated GL/D3D objects with the same ID */
+    for (int i = 0; i < count; i++) {
+        if (slots[i] >= 0 && c->gfx_cache[slots[i]].used) {
+            g_cu264_cu.cuGraphicsUnregisterResource(c->gfx_cache[slots[i]].res);
+            c->gfx_cache[slots[i]].used = 0;
+            c->gfx_cache[slots[i]].res = NULL;
+        }
+        uint32_t id = ids ? ids[i] : 0u;
+        int tgt = targets ? targets[i] : 0;
+        void *ptr = ptrs ? ptrs[i] : NULL;
+        if (enc_gfx_register(c, kind, id, tgt, ptr, &out_res[i]) != 0) return -1;
+    }
+    return (g_cu264_cu.cuGraphicsMapResources((unsigned int)count, out_res, c->stream) == 0) ? 0 : -1;
+}
+
+static int enc_fmt_plane_info(
+    Cu264EncCtx *c, int pix_fmt,
+    int *out_nplanes, size_t row_bytes[3], int rows[3]
+) {
+    int ow = c->orig_w, oh = c->orig_h;
+    int ow_c = (ow + 1) >> 1;
+    int oh_c = (oh + 1) >> 1;
+    if (pix_fmt == CU264_FMT_NV12) {
+        *out_nplanes = 2;
+        row_bytes[0] = (size_t)ow;         rows[0] = oh;
+        row_bytes[1] = (size_t)ow_c * 2u;  rows[1] = oh_c;
+        row_bytes[2] = 0;                  rows[2] = 0;
+        return 0;
+    }
+    if (pix_fmt == CU264_FMT_YUV420P) {
+        *out_nplanes = 3;
+        row_bytes[0] = (size_t)ow;   rows[0] = oh;
+        row_bytes[1] = (size_t)ow_c; rows[1] = oh_c;
+        row_bytes[2] = (size_t)ow_c; rows[2] = oh_c;
+        return 0;
+    }
+    if (pix_fmt == CU264_FMT_BGRA || pix_fmt == CU264_FMT_RGBA) {
+        *out_nplanes = 1;
+        row_bytes[0] = (size_t)ow * 4u; rows[0] = oh;
+        row_bytes[1] = 0;               rows[1] = 0;
+        row_bytes[2] = 0;               rows[2] = 0;
+        return 0;
+    }
+    return -1;
+}
+
 int cu264_enc_encode_device(
     void *enc,
     const Cu264DevInput *input,
@@ -2283,7 +2539,8 @@ int cu264_enc_encode_device(
     Cu264EncStats *out_stats
 ) {
     Cu264EncCtx *c = (Cu264EncCtx *)enc;
-    if (!c || !input || !input->planes[0]) return -1;
+    if (!c || !input) return -1;
+    if (input->pix_fmt != CU264_FMT_STAGED && !input->planes[0]) return -1;
     g_cu264_cu.cuCtxSetCurrent(c->cu_ctx);
 
     double t0 = cu264_mono_ms();
@@ -2300,56 +2557,454 @@ int cu264_enc_encode_device(
         }
     }
 
-    int orig_w = c->orig_w, orig_h = c->orig_h;
-    int coded_w = c->width, coded_h = c->height;
-    int cw = coded_w >> 1, ch = coded_h >> 1;
+    if (input->pix_fmt == CU264_FMT_STAGED) {
+        return enc_submit_gpu_frame(c, c->d_src_y, c->d_src_uv, t0, force_idr, out_buf, out_stats);
+    }
 
-    if (input->pix_fmt == CU264_FMT_NV12 || input->pix_fmt == CU264_FMT_YUV420P) {
-        int is_i420 = (input->pix_fmt == CU264_FMT_YUV420P) ? 1 : 0;
-        if (!input->planes[1] || (is_i420 && !input->planes[2])) return -1;
-        int s0 = (input->strides[0] > 0) ? input->strides[0] : orig_w;
-        int s1 = (input->strides[1] > 0) ? input->strides[1] : (is_i420 ? ((orig_w + 1) >> 1) : s0);
-        int s2 = (input->strides[2] > 0) ? input->strides[2] : s1;
-
-        if (!is_i420 && orig_w == coded_w && orig_h == coded_h && s0 == coded_w && s1 == coded_w) {
+    if (input->pix_fmt == CU264_FMT_NV12) {
+        int s0 = (input->strides[0] > 0) ? input->strides[0] : c->orig_w;
+        int s1 = (input->strides[1] > 0) ? input->strides[1] : s0;
+        if (c->orig_w == c->width && c->orig_h == c->height && s0 == c->width && s1 == c->width) {
+            if (!input->planes[1]) return -1;
             return enc_submit_gpu_frame(c, (CUdeviceptr)input->planes[0], (CUdeviceptr)input->planes[1],
                                         t0, force_idr, out_buf, out_stats);
         }
-
-        CUdeviceptr p0 = (CUdeviceptr)input->planes[0];
-        CUdeviceptr p1 = (CUdeviceptr)input->planes[1];
-        CUdeviceptr p2 = (CUdeviceptr)(is_i420 ? input->planes[2] : 0);
-        void *st_args[13] = {
-            &p0, &p1, &p2, &c->d_src_y, &c->d_src_uv,
-            &orig_w, &orig_h, &coded_w, &coded_h,
-            &s0, &s1, &s2, &is_i420
-        };
-        if (g_cu264_cu.cuLaunchKernel(
-                c->fn_stage_yuv, (unsigned)((cw + 15) >> 4), (unsigned)((ch + 15) >> 4), 1,
-                16, 16, 1, 0, c->stream, st_args, NULL) != 0) {
-            return -1;
-        }
-        return enc_submit_gpu_frame(c, c->d_src_y, c->d_src_uv, t0, force_idr, out_buf, out_stats);
     }
 
-    if (input->pix_fmt == CU264_FMT_BGRA || input->pix_fmt == CU264_FMT_RGBA) {
-        int is_rgba = (input->pix_fmt == CU264_FMT_RGBA) ? 1 : 0;
-        int pitch = (input->strides[0] > 0) ? input->strides[0] : (orig_w * 4);
-        CUdeviceptr p0 = (CUdeviceptr)input->planes[0];
-        void *rgb_args[9] = {
-            &p0, &c->d_src_y, &c->d_src_uv,
-            &orig_w, &orig_h, &coded_w, &coded_h,
-            &pitch, &is_rgba
-        };
-        if (g_cu264_cu.cuLaunchKernel(
-                c->fn_stage_rgb, (unsigned)((cw + 15) >> 4), (unsigned)((ch + 15) >> 4), 1,
-                16, 16, 1, 0, c->stream, rgb_args, NULL) != 0) {
-            return -1;
-        }
-        return enc_submit_gpu_frame(c, c->d_src_y, c->d_src_uv, t0, force_idr, out_buf, out_stats);
+    if (enc_stage_from_ptrs(
+            c,
+            (CUdeviceptr)input->planes[0],
+            (CUdeviceptr)input->planes[1],
+            (CUdeviceptr)input->planes[2],
+            input->strides[0], input->strides[1], input->strides[2],
+            input->pix_fmt) != 0) {
+        return -1;
+    }
+    return enc_submit_gpu_frame(c, c->d_src_y, c->d_src_uv, t0, force_idr, out_buf, out_stats);
+}
+
+int cu264_enc_gl_available(void *enc) {
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || !g_cu264_cu.ready || !g_cu264_cu.has_gl_interop) return 0;
+    if (!g_cu264_cu.cuGLGetDevices_v2) return 1;
+    unsigned int cnt = 0;
+    CUdevice devs[16];
+    if (g_cu264_cu.cuGLGetDevices_v2(&cnt, devs, 16u, CU264_GL_DEVICE_LIST_ALL) != 0 || cnt == 0) {
+        return 0;
+    }
+    for (unsigned int i = 0; i < cnt && i < 16u; i++) {
+        if (devs[i] == c->cu_dev) return 1;
+    }
+    return 0;
+}
+
+int cu264_enc_stage_gl_textures(
+    void *enc,
+    const uint32_t tex_ids[3],
+    const int targets[3],
+    int pix_fmt
+) {
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || !tex_ids || !g_cu264_cu.ready || !g_cu264_cu.has_gl_interop) return -1;
+
+    int nplanes = 0;
+    size_t row_bytes[3] = {0, 0, 0};
+    int rows[3] = {0, 0, 0};
+    if (enc_fmt_plane_info(c, pix_fmt, &nplanes, row_bytes, rows) != 0) return -1;
+
+    int tgts[3];
+    for (int i = 0; i < nplanes; i++) {
+        if (tex_ids[i] == 0u) return -1;
+        tgts[i] = (targets && targets[i] != 0) ? targets[i] : CU264_GL_TARGET_2D;
     }
 
+    if (enc_ctx_push(c) != 0) return -1;
+
+    CUgraphicsResource res[3] = {NULL, NULL, NULL};
+    if (enc_gfx_map_batch(c, nplanes, 0, tex_ids, tgts, NULL, res) != 0) {
+        enc_ctx_pop();
+        return -1;
+    }
+
+    int rc = -1;
+    CUarray arr[3] = {NULL, NULL, NULL};
+    for (int i = 0; i < nplanes; i++) {
+        if (g_cu264_cu.cuGraphicsSubResourceGetMappedArray(&arr[i], res[i], 0u, 0u) != 0 || !arr[i]) {
+            goto unmap;
+        }
+    }
+
+    if (pix_fmt == CU264_FMT_NV12) {
+        rc = enc_copy_nv12_arrays_to_src(c, arr[0], arr[1]);
+    } else if (pix_fmt == CU264_FMT_YUV420P) {
+        size_t sz0 = row_bytes[0] * (size_t)rows[0];
+        size_t off1 = (sz0 + 255u) & ~(size_t)255u;
+        size_t sz1 = row_bytes[1] * (size_t)rows[1];
+        size_t off2 = (off1 + sz1 + 255u) & ~(size_t)255u;
+        size_t sz2 = row_bytes[2] * (size_t)rows[2];
+        size_t total = off2 + sz2;
+        if (enc_ensure_stage_tmp(c, total) != 0) goto unmap;
+        size_t offs[3];
+        offs[0] = 0;
+        offs[1] = off1;
+        offs[2] = off2;
+        for (int i = 0; i < 3; i++) {
+            Cu264CudaMemcpy2D cp;
+            memset(&cp, 0, sizeof(cp));
+            cp.srcMemoryType = CU264_MEMTYPE_ARRAY;
+            cp.srcArray = arr[i];
+            cp.dstMemoryType = CU264_MEMTYPE_DEVICE;
+            cp.dstDevice = c->d_stage_tmp + (CUdeviceptr)offs[i];
+            cp.dstPitch = row_bytes[i];
+            cp.WidthInBytes = row_bytes[i];
+            cp.Height = (size_t)rows[i];
+            if (g_cu264_cu.cuMemcpy2DAsync_v2(&cp, c->stream) != 0) goto unmap;
+        }
+        rc = enc_stage_from_ptrs(
+            c, c->d_stage_tmp, c->d_stage_tmp + (CUdeviceptr)off1, c->d_stage_tmp + (CUdeviceptr)off2,
+            (int)row_bytes[0], (int)row_bytes[1], (int)row_bytes[2], CU264_FMT_YUV420P);
+    } else {
+        size_t total = row_bytes[0] * (size_t)rows[0];
+        if (enc_ensure_stage_tmp(c, total) != 0) goto unmap;
+        Cu264CudaMemcpy2D cp;
+        memset(&cp, 0, sizeof(cp));
+        cp.srcMemoryType = CU264_MEMTYPE_ARRAY;
+        cp.srcArray = arr[0];
+        cp.dstMemoryType = CU264_MEMTYPE_DEVICE;
+        cp.dstDevice = c->d_stage_tmp;
+        cp.dstPitch = row_bytes[0];
+        cp.WidthInBytes = row_bytes[0];
+        cp.Height = (size_t)rows[0];
+        if (g_cu264_cu.cuMemcpy2DAsync_v2(&cp, c->stream) != 0) goto unmap;
+        rc = enc_stage_from_ptrs(c, c->d_stage_tmp, 0, 0, (int)row_bytes[0], 0, 0, pix_fmt);
+    }
+
+unmap:
+    (void)g_cu264_cu.cuGraphicsUnmapResources((unsigned int)nplanes, res, c->stream);
+    enc_ctx_pop();
+    return rc;
+}
+
+int cu264_enc_encode_gl_textures(
+    void *enc,
+    const uint32_t tex_ids[3],
+    const int targets[3],
+    int pix_fmt,
+    int force_idr,
+    const uint8_t **out_buf,
+    Cu264EncStats *out_stats
+) {
+    if (cu264_enc_stage_gl_textures(enc, tex_ids, targets, pix_fmt) != 0) return -1;
+    Cu264DevInput dev;
+    memset(&dev, 0, sizeof(dev));
+    dev.pix_fmt = CU264_FMT_STAGED;
+    return cu264_enc_encode_device(enc, &dev, force_idr, out_buf, out_stats);
+}
+
+int cu264_enc_stage_gl_buffer(
+    void *enc,
+    uint32_t buffer_id,
+    const size_t plane_offsets[3],
+    const int plane_strides[3],
+    int pix_fmt
+) {
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || buffer_id == 0u || !g_cu264_cu.ready || !g_cu264_cu.has_gl_interop) return -1;
+
+    int nplanes = 0;
+    size_t row_bytes[3] = {0, 0, 0};
+    int rows[3] = {0, 0, 0};
+    if (enc_fmt_plane_info(c, pix_fmt, &nplanes, row_bytes, rows) != 0) return -1;
+
+    if (enc_ctx_push(c) != 0) return -1;
+
+    uint32_t ids[3] = {buffer_id, 0u, 0u};
+    int tgts[3] = {0, 0, 0};
+    CUgraphicsResource res[3] = {NULL, NULL, NULL};
+    if (enc_gfx_map_batch(c, 1, 1, ids, tgts, NULL, res) != 0) {
+        enc_ctx_pop();
+        return -1;
+    }
+
+    int rc = -1;
+    CUdeviceptr base = 0;
+    size_t mapped_sz = 0;
+    if (g_cu264_cu.cuGraphicsResourceGetMappedPointer_v2(&base, &mapped_sz, res[0]) != 0 || !base) {
+        goto unmap;
+    }
+
+    int strides[3] = {0, 0, 0};
+    CUdeviceptr ptrs[3] = {0, 0, 0};
+    size_t cur_off = 0;
+    for (int i = 0; i < nplanes; i++) {
+        size_t off = plane_offsets ? plane_offsets[i] : cur_off;
+        int st = (plane_strides && plane_strides[i] > 0)
+               ? plane_strides[i]
+               : ((i == 1 && pix_fmt == CU264_FMT_NV12) ? strides[0] : (int)row_bytes[i]);
+        if ((size_t)st < row_bytes[i]) goto unmap;
+        size_t span = (rows[i] > 0) ? ((size_t)(rows[i] - 1) * (size_t)st + row_bytes[i]) : 0u;
+        if (off > mapped_sz || span > mapped_sz - off) goto unmap;
+        ptrs[i] = base + (CUdeviceptr)off;
+        strides[i] = st;
+        cur_off = off + (size_t)rows[i] * (size_t)st;
+    }
+
+    rc = enc_stage_from_ptrs(c, ptrs[0], ptrs[1], ptrs[2], strides[0], strides[1], strides[2], pix_fmt);
+
+unmap:
+    (void)g_cu264_cu.cuGraphicsUnmapResources(1u, res, c->stream);
+    enc_ctx_pop();
+    return rc;
+}
+
+int cu264_enc_stage_dmabuf(
+    void *enc,
+    const int fds[3],
+    const size_t plane_offsets[3],
+    const int plane_strides[3],
+    const size_t plane_sizes[3],
+    int pix_fmt
+) {
+#ifdef _WIN32
+    (void)enc; (void)fds; (void)plane_offsets; (void)plane_strides; (void)plane_sizes; (void)pix_fmt;
     return -1;
+#else
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || !fds || !g_cu264_cu.ready || !g_cu264_cu.has_ext_mem) return -1;
+
+    int nplanes = 0;
+    size_t row_bytes[3] = {0, 0, 0};
+    int rows[3] = {0, 0, 0};
+    if (enc_fmt_plane_info(c, pix_fmt, &nplanes, row_bytes, rows) != 0) return -1;
+
+    int strides[3] = {0, 0, 0};
+    int uniq_fd[3] = {-1, -1, -1};
+    size_t uniq_sz[3] = {0, 0, 0};
+    int plane_uniq[3] = {0, 0, 0};
+    int n_uniq = 0;
+
+    for (int i = 0; i < nplanes; i++) {
+        if (fds[i] < 0) return -1;
+        size_t off = plane_offsets ? plane_offsets[i] : 0u;
+        int st = (plane_strides && plane_strides[i] > 0)
+               ? plane_strides[i]
+               : ((i == 1 && pix_fmt == CU264_FMT_NV12) ? strides[0] : (int)row_bytes[i]);
+        if ((size_t)st < row_bytes[i]) return -1;
+        size_t span = (rows[i] > 0) ? ((size_t)(rows[i] - 1) * (size_t)st + row_bytes[i]) : 0u;
+        size_t declared = (plane_sizes && plane_sizes[i] > off + span) ? plane_sizes[i] : (off + span);
+        strides[i] = st;
+
+        int u = -1;
+        for (int j = 0; j < n_uniq; j++) {
+            if (uniq_fd[j] == fds[i]) {
+                u = j;
+                break;
+            }
+        }
+        if (u < 0) {
+            u = n_uniq++;
+            uniq_fd[u] = fds[i];
+            uniq_sz[u] = declared;
+        } else if (declared > uniq_sz[u]) {
+            uniq_sz[u] = declared;
+        }
+        plane_uniq[i] = u;
+    }
+
+    if (enc_ctx_push(c) != 0) return -1;
+
+    CUexternalMemory ext[3] = {NULL, NULL, NULL};
+    CUdeviceptr base[3] = {0, 0, 0};
+    int rc = -1;
+
+    for (int u = 0; u < n_uniq; u++) {
+        int dup_fd = dup(uniq_fd[u]);
+        if (dup_fd < 0) goto cleanup;
+
+        Cu264CudaExtMemHandleDesc hdesc;
+        memset(&hdesc, 0, sizeof(hdesc));
+        hdesc.type = CU264_EXTMEM_HANDLE_DMABUF_FD;
+        hdesc.handle.fd = dup_fd;
+        hdesc.size = (unsigned long long)uniq_sz[u];
+        if (g_cu264_cu.cuImportExternalMemory(&ext[u], &hdesc) != 0 || !ext[u]) {
+            close(dup_fd);
+            ext[u] = NULL;
+            goto cleanup;
+        }
+
+        Cu264CudaExtMemBufDesc bdesc;
+        memset(&bdesc, 0, sizeof(bdesc));
+        bdesc.offset = 0;
+        bdesc.size = (unsigned long long)uniq_sz[u];
+        if (g_cu264_cu.cuExternalMemoryGetMappedBuffer(&base[u], ext[u], &bdesc) != 0 || !base[u]) {
+            base[u] = 0;
+            goto cleanup;
+        }
+    }
+
+    CUdeviceptr ptrs[3] = {0, 0, 0};
+    for (int i = 0; i < nplanes; i++) {
+        size_t off = plane_offsets ? plane_offsets[i] : 0u;
+        ptrs[i] = base[plane_uniq[i]] + (CUdeviceptr)off;
+    }
+
+    if (enc_stage_from_ptrs(c, ptrs[0], ptrs[1], ptrs[2], strides[0], strides[1], strides[2], pix_fmt) == 0) {
+        if (g_cu264_cu.cuStreamSynchronize(c->stream) == 0) rc = 0;
+    }
+
+cleanup:
+    for (int u = 0; u < n_uniq; u++) {
+        if (base[u]) g_cu264_cu.cuMemFree_v2(base[u]);
+        if (ext[u]) g_cu264_cu.cuDestroyExternalMemory(ext[u]);
+    }
+    enc_ctx_pop();
+    return rc;
+#endif
+}
+
+int cu264_enc_device_luid(void *enc, uint8_t luid_out[8], uint32_t *node_mask_out) {
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || !luid_out || !g_cu264_cu.ready || !g_cu264_cu.cuDeviceGetLuid) return -1;
+    char luid[8] = {0};
+    unsigned int mask = 0;
+    if (g_cu264_cu.cuDeviceGetLuid(luid, &mask, c->cu_dev) != 0) return -1;
+    memcpy(luid_out, luid, 8);
+    if (node_mask_out) *node_mask_out = (uint32_t)mask;
+    return 0;
+}
+
+int cu264_enc_stage_d3d11_resource(void *enc, void *d3d11_resource, int pix_fmt) {
+#ifndef _WIN32
+    (void)enc; (void)d3d11_resource; (void)pix_fmt;
+    return -1;
+#else
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || !d3d11_resource || pix_fmt != CU264_FMT_NV12 ||
+        !g_cu264_cu.ready || !g_cu264_cu.cuGraphicsD3D11RegisterResource ||
+        !g_cu264_cu.cuGraphicsMapResources || !g_cu264_cu.cuGraphicsUnmapResources ||
+        !g_cu264_cu.cuGraphicsSubResourceGetMappedArray || !g_cu264_cu.cuArrayGetPlane ||
+        !g_cu264_cu.cuMemcpy2DAsync_v2 || !g_cu264_cu.cuGraphicsUnregisterResource) {
+        return -1;
+    }
+    if (enc_ctx_push(c) != 0) return -1;
+
+    void *ptrs[3] = {d3d11_resource, NULL, NULL};
+    CUgraphicsResource res[3] = {NULL, NULL, NULL};
+    if (enc_gfx_map_batch(c, 1, 2, NULL, NULL, ptrs, res) != 0) {
+        enc_ctx_pop();
+        return -1;
+    }
+
+    int rc = -1;
+    CUarray root = NULL, arr_y = NULL, arr_uv = NULL;
+    if (g_cu264_cu.cuGraphicsSubResourceGetMappedArray(&root, res[0], 0u, 0u) == 0 && root &&
+        g_cu264_cu.cuArrayGetPlane(&arr_y, root, 0u) == 0 && arr_y &&
+        g_cu264_cu.cuArrayGetPlane(&arr_uv, root, 1u) == 0 && arr_uv) {
+        if (enc_copy_nv12_arrays_to_src(c, arr_y, arr_uv) == 0 &&
+            g_cu264_cu.cuStreamSynchronize(c->stream) == 0) {
+            rc = 0;
+        }
+    }
+    (void)g_cu264_cu.cuGraphicsUnmapResources(1u, res, c->stream);
+    enc_ctx_pop();
+    return rc;
+#endif
+}
+
+int cu264_enc_stage_d3d11_handle(void *enc, uint64_t handle_val, int is_nt_handle, int pix_fmt) {
+#ifndef _WIN32
+    (void)enc; (void)handle_val; (void)is_nt_handle; (void)pix_fmt;
+    return -1;
+#else
+    Cu264EncCtx *c = (Cu264EncCtx *)enc;
+    if (!c || !handle_val || pix_fmt != CU264_FMT_NV12 ||
+        !g_cu264_cu.ready || !g_cu264_cu.has_ext_mipmap) {
+        return -1;
+    }
+    if (enc_ctx_push(c) != 0) return -1;
+
+    int slot = -1;
+    for (int i = 0; i < 32; i++) {
+        if (c->d3d_ext_cache[i].used &&
+            c->d3d_ext_cache[i].handle_val == handle_val &&
+            c->d3d_ext_cache[i].is_nt == (is_nt_handle ? 1 : 0)) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot < 0) {
+        Cu264CudaExtMemHandleDesc hdesc;
+        memset(&hdesc, 0, sizeof(hdesc));
+        hdesc.type = is_nt_handle ? CU264_EXTMEM_HANDLE_D3D11_RES : CU264_EXTMEM_HANDLE_D3D11_KMT;
+        hdesc.handle.win32.handle = (void *)(uintptr_t)handle_val;
+        hdesc.size = (unsigned long long)((size_t)c->orig_w * (size_t)c->orig_h * 3u / 2u);
+        hdesc.flags = CU264_EXTMEM_DEDICATED;
+
+        CUexternalMemory ext_mem = NULL;
+        CUmipmappedArray mipmap = NULL;
+        CUarray root = NULL, arr_y = NULL, arr_uv = NULL;
+        if (g_cu264_cu.cuImportExternalMemory(&ext_mem, &hdesc) != 0 || !ext_mem) {
+            enc_ctx_pop();
+            return -1;
+        }
+
+        Cu264CudaExtMemMipmapDesc mdesc;
+        memset(&mdesc, 0, sizeof(mdesc));
+        mdesc.offset = 0;
+        mdesc.arrayDesc.Width = (size_t)c->orig_w;
+        mdesc.arrayDesc.Height = (size_t)c->orig_h;
+        mdesc.arrayDesc.Depth = 1u;
+        mdesc.arrayDesc.Format = CU264_AD_FORMAT_NV12;
+        mdesc.arrayDesc.NumChannels = 1u;
+        mdesc.numLevels = 1u;
+
+        if (g_cu264_cu.cuExternalMemoryGetMappedMipmappedArray(&mipmap, ext_mem, &mdesc) != 0 || !mipmap ||
+            g_cu264_cu.cuMipmappedArrayGetLevel(&root, mipmap, 0u) != 0 || !root ||
+            g_cu264_cu.cuArrayGetPlane(&arr_y, root, 0u) != 0 || !arr_y ||
+            g_cu264_cu.cuArrayGetPlane(&arr_uv, root, 1u) != 0 || !arr_uv) {
+            if (mipmap) g_cu264_cu.cuMipmappedArrayDestroy(mipmap);
+            g_cu264_cu.cuDestroyExternalMemory(ext_mem);
+            enc_ctx_pop();
+            return -1;
+        }
+
+        for (int i = 0; i < 32; i++) {
+            if (!c->d3d_ext_cache[i].used) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = c->d3d_ext_next;
+            c->d3d_ext_next = (c->d3d_ext_next + 1) & 31;
+            if (c->d3d_ext_cache[slot].used) {
+                g_cu264_cu.cuStreamSynchronize(c->stream);
+                if (c->d3d_ext_cache[slot].mipmap) {
+                    g_cu264_cu.cuMipmappedArrayDestroy(c->d3d_ext_cache[slot].mipmap);
+                }
+                if (c->d3d_ext_cache[slot].ext_mem) {
+                    g_cu264_cu.cuDestroyExternalMemory(c->d3d_ext_cache[slot].ext_mem);
+                }
+            }
+        }
+        c->d3d_ext_cache[slot].used = 1;
+        c->d3d_ext_cache[slot].handle_val = handle_val;
+        c->d3d_ext_cache[slot].is_nt = is_nt_handle ? 1 : 0;
+        c->d3d_ext_cache[slot].ext_mem = ext_mem;
+        c->d3d_ext_cache[slot].mipmap = mipmap;
+        c->d3d_ext_cache[slot].arr_y = arr_y;
+        c->d3d_ext_cache[slot].arr_uv = arr_uv;
+    }
+
+    int rc = -1;
+    if (enc_copy_nv12_arrays_to_src(c, c->d3d_ext_cache[slot].arr_y, c->d3d_ext_cache[slot].arr_uv) == 0 &&
+        g_cu264_cu.cuStreamSynchronize(c->stream) == 0) {
+        rc = 0;
+    }
+    enc_ctx_pop();
+    return rc;
+#endif
 }
 
 int cu264_enc_encode_nv12(
@@ -2463,7 +3118,23 @@ void cu264_enc_destroy(void *enc) {
     free(c->cabac_mvd);
     free(c->cabac_t8x8);
     if (g_cu264_cu.ready) {
+        for (int i = 0; i < 64; i++) {
+            if (c->gfx_cache[i].used && c->gfx_cache[i].res && g_cu264_cu.cuGraphicsUnregisterResource) {
+                g_cu264_cu.cuGraphicsUnregisterResource(c->gfx_cache[i].res);
+            }
+        }
+        for (int i = 0; i < 32; i++) {
+            if (c->d3d_ext_cache[i].used) {
+                if (c->d3d_ext_cache[i].mipmap && g_cu264_cu.cuMipmappedArrayDestroy) {
+                    g_cu264_cu.cuMipmappedArrayDestroy(c->d3d_ext_cache[i].mipmap);
+                }
+                if (c->d3d_ext_cache[i].ext_mem && g_cu264_cu.cuDestroyExternalMemory) {
+                    g_cu264_cu.cuDestroyExternalMemory(c->d3d_ext_cache[i].ext_mem);
+                }
+            }
+        }
         destroy_enc_graphs(c);
+        if (c->d_stage_tmp) g_cu264_cu.cuMemFree_v2(c->d_stage_tmp);
         if (c->h_src_y) g_cu264_cu.cuMemFreeHost(c->h_src_y);
         if (c->h_src_uv) g_cu264_cu.cuMemFreeHost(c->h_src_uv);
         if (c->h_meta) g_cu264_cu.cuMemFreeHost(c->h_meta);

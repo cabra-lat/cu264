@@ -40,17 +40,21 @@ int main(int argc, char **argv) {
 
     const char *id = NULL;
     int found = 0;
+    int found_soft = 0;
     for (size_t i = 0; obs_enum_encoder_types(i, &id); i++) {
-        if (id && strcmp(id, "cu264_h264") == 0) {
-            found = 1;
-            break;
-        }
+        if (id && strcmp(id, "cu264_h264") == 0) found = 1;
+        if (id && strcmp(id, "cu264_h264_soft") == 0) found_soft = 1;
     }
-    REQUIRE(found == 1);
+    REQUIRE(found == 1 && found_soft == 1);
 
     const char *disp = obs_encoder_get_display_name("cu264_h264");
     REQUIRE(disp != NULL && strcmp(disp, "cu264 H.264 (CUDA Compute)") == 0);
-    REQUIRE((obs_get_encoder_caps("cu264_h264") & OBS_ENCODER_CAP_DYN_BITRATE) != 0);
+    uint32_t caps = obs_get_encoder_caps("cu264_h264");
+    REQUIRE((caps & OBS_ENCODER_CAP_DYN_BITRATE) != 0);
+    REQUIRE((caps & OBS_ENCODER_CAP_PASS_TEXTURE) != 0);
+    uint32_t soft_caps = obs_get_encoder_caps("cu264_h264_soft");
+    REQUIRE((soft_caps & OBS_ENCODER_CAP_DYN_BITRATE) != 0);
+    REQUIRE((soft_caps & OBS_ENCODER_CAP_INTERNAL) != 0);
 
     obs_data_t *defs = obs_encoder_defaults("cu264_h264");
     REQUIRE(defs != NULL);

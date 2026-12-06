@@ -104,6 +104,9 @@ jobs:
             tests/test_ffmpeg_bridge.c plugins/ffmpeg/libcu264_avbridge.a -L. -lcu264 -Wl,-rpath,. \
             $(pkg-config --libs libavcodec libavutil) -o /tmp/test_ffmpeg_bridge
 
+          gcc -O2 -std=c11 -Wvla -Wall -Wextra -Werror -Iinclude tests/test_zero_copy.c libcu264.a -ldl -lpthread -lm -o /tmp/test_zero_copy
+          /tmp/test_zero_copy --cpu-only
+
       - name: Cross-compile Windows PE binaries with MinGW-w64 & verify exports
         run: |
           make clean

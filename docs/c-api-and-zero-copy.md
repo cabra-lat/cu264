@@ -75,6 +75,7 @@ Both `cu264_enc` and `cu264_dec` share the CUDA Driver **Primary Context** (`cuD
 | `CU264_FMT_YUV420P` (`1`) | `planes[0]=Y`, `planes[1]=U`, `planes[2]=V` | Packed/padded into internal GPU NV12 via `k_enc_stage_yuv` |
 | `CU264_FMT_BGRA` (`2`) | `planes[0]` packed 32-bit `B,G,R,A` | Converted in VRAM via `k_enc_stage_rgb32` (`BT.601` studio swing) |
 | `CU264_FMT_RGBA` (`3`) | `planes[0]` packed 32-bit `R,G,B,A` | Converted in VRAM via `k_enc_stage_rgb32` (`BT.601` studio swing) |
+| `CU264_FMT_STAGED` (`4`) | Internal encoder VRAM staging | Encodes frame already staged via `cu264_enc_stage_*()` |
 
 ### Example: Zero-Copy Decode -> Encode GPU Pipeline
 ```c
@@ -95,3 +96,19 @@ while (cu264_dec_flush_device(dec, &df) == 1) {
     /* forward df.nv12 to cu264_enc_encode_device or downstream CUDA interop */
 }
 ```
+
+---
+
+## Graphics & External-Memory Interop Helpers
+
+For OpenGL, PBO, Linux DMA-BUF, and Windows D3D11 pipelines, `cu264` provides dynamic Driver API interop (zero compile/link dependency on OpenGL, `gstgl`, or `d3d11.lib`):
+
+- **OpenGL Textures / PBOs (call while the GL context is current):**
+  - `cu264_enc_gl_available(enc)` — returns `1` when the current OpenGL context is backed by the encoder's CUDA GPU (`cuGLGetDevices_v2`), `0` otherwise.
+  - `cu264_enc_stage_gl_textures(enc, tex_ids, targets, pix_fmt)` — caches `cuGraphicsGLRegisterImage` handles, copies/converts (`NV12`, `YUV420P`, `RGBA`, `BGRA`) into encoder VRAM, applies edge padding (`k_enc_pad_nv12`), and unmaps immediately so the caller can release GL locks before encoding with `CU264_FMT_STAGED`. (`cu264_enc_encode_gl_textures` wraps stage + encode in one call; `Cu264GlTarget` selects `CU264_GL_TARGET_2D` or `CU264_GL_TARGET_RECTANGLE`.)
+  - `cu264_enc_stage_gl_buffer(enc, buffer_id, plane_offsets, plane_strides, pix_fmt)` — zero-copy stages linear OpenGL PBOs via `cuGraphicsGLRegisterBuffer` + `cuGraphicsResourceGetMappedPointer_v2`.
+- **Linux DMA-BUF:**
+  - `cu264_enc_stage_dmabuf(enc, fds, plane_offsets, plane_strides, plane_sizes, pix_fmt)` — imports `dup()`-ed DMA-BUF FDs via `cuImportExternalMemory` (`CU_EXTERNAL_MEMORY_HANDLE_TYPE_DMABUF_FD`) without taking ownership of caller FDs; returns `-1` cleanly when unsupported so plugins fall back to host mmap.
+- **Windows Direct3D 11:**
+  - `cu264_enc_device_luid(enc, luid_out, &node_mask)` — returns the 8-byte DXGI adapter LUID of the active CUDA GPU.
+  - `cu264_enc_stage_d3d11_resource(enc, d3d11_tex, CU264_FMT_NV12)` / `cu264_enc_stage_d3d11_handle(enc, handle, is_nt, CU264_FMT_NV12)` — copies locked `DXGI_FORMAT_NV12` Y and UV sub-arrays via `cuGraphicsD3D11RegisterResource` / `cuImportExternalMemory` + `cuArrayGetPlane`.

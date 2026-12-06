@@ -13,6 +13,7 @@
 #ifndef CU264_H
 #define CU264_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifndef CU264_VERSION
@@ -152,8 +153,14 @@ typedef enum {
     CU264_FMT_NV12    = 0, /* planes[0]=Y (strides[0]), planes[1]=UV (strides[1]) */
     CU264_FMT_YUV420P = 1, /* planes[0]=Y, planes[1]=U, planes[2]=V */
     CU264_FMT_BGRA    = 2, /* planes[0]=32-bit B,G,R,A pixels (BT.601 studio conversion on GPU) */
-    CU264_FMT_RGBA    = 3  /* planes[0]=32-bit R,G,B,A pixels (BT.601 studio conversion on GPU) */
+    CU264_FMT_RGBA    = 3, /* planes[0]=32-bit R,G,B,A pixels (BT.601 studio conversion on GPU) */
+    CU264_FMT_STAGED  = 4  /* Frame already staged into encoder VRAM via cu264_enc_stage_*() */
 } Cu264DevPixFmt;
+
+typedef enum {
+    CU264_GL_TARGET_2D        = 0x0DE1, /* GL_TEXTURE_2D */
+    CU264_GL_TARGET_RECTANGLE = 0x84F5  /* GL_TEXTURE_RECTANGLE */
+} Cu264GlTarget;
 
 typedef struct {
     uint64_t planes[3];   /* CUDA CUdeviceptr values */
@@ -166,6 +173,7 @@ typedef struct {
  * Zero-copy encode directly from CUDA device memory (no host staging or PCIe upload).
  * Tight, uncropped NV12 inputs are read directly in-place; strided/cropped NV12, YUV420p,
  * BGRA, or RGBA inputs are padded/converted in VRAM on-GPU before encoding.
+ * Pass pix_fmt=CU264_FMT_STAGED after staging a frame via cu264_enc_stage_*().
  */
 CU264_API int cu264_enc_encode_device(
     void *enc,
@@ -173,6 +181,91 @@ CU264_API int cu264_enc_encode_device(
     int force_idr,
     const uint8_t **out_buf,
     Cu264EncStats *out_stats
+);
+
+/**
+ * Check on the caller's OpenGL thread (with an active GL context) whether CUDA/GL
+ * zero-copy interop matches the encoder's GPU device. Returns 1 if compatible, 0 otherwise.
+ */
+CU264_API int cu264_enc_gl_available(void *enc);
+
+/**
+ * Copy/convert OpenGL textures directly on-GPU into encoder staging VRAM (must be called
+ * on the OpenGL context thread while textures are bound/valid; afterwards release any GL locks
+ * and call cu264_enc_encode_device with pix_fmt=CU264_FMT_STAGED).
+ * targets may be NULL to default all planes to CU264_GL_TARGET_2D.
+ */
+CU264_API int cu264_enc_stage_gl_textures(
+    void *enc,
+    const uint32_t tex_ids[3],
+    const int targets[3],
+    int pix_fmt
+);
+
+/**
+ * Convenience single-call OpenGL texture encode (must be called on the OpenGL context thread).
+ */
+CU264_API int cu264_enc_encode_gl_textures(
+    void *enc,
+    const uint32_t tex_ids[3],
+    const int targets[3],
+    int pix_fmt,
+    int force_idr,
+    const uint8_t **out_buf,
+    Cu264EncStats *out_stats
+);
+
+/**
+ * Copy/convert a linear OpenGL PBO/buffer object on-GPU into encoder staging VRAM
+ * (must be called on the OpenGL context thread). Follow with CU264_FMT_STAGED encode.
+ */
+CU264_API int cu264_enc_stage_gl_buffer(
+    void *enc,
+    uint32_t buffer_id,
+    const size_t plane_offsets[3],
+    const int plane_strides[3],
+    int pix_fmt
+);
+
+/**
+ * Zero-copy stage from Linux DMA-BUF file descriptor(s) into encoder VRAM via CUDA
+ * external memory import (does not close caller fds). Returns -1 if unsupported so
+ * callers can transparently fall back to host mmap/staging.
+ */
+CU264_API int cu264_enc_stage_dmabuf(
+    void *enc,
+    const int fds[3],
+    const size_t plane_offsets[3],
+    const int plane_strides[3],
+    const size_t plane_sizes[3],
+    int pix_fmt
+);
+
+/**
+ * Query the 8-byte DXGI adapter LUID and node mask of the encoder's CUDA device (Windows;
+ * returns 0 on success, -1 if unavailable).
+ */
+CU264_API int cu264_enc_device_luid(void *enc, uint8_t luid_out[8], uint32_t *node_mask_out);
+
+/**
+ * Zero-copy stage from an ID3D11Texture2D* (DXGI_FORMAT_NV12) on Windows while holding any
+ * IDXGIKeyedMutex lock, copying into encoder VRAM before returning.
+ */
+CU264_API int cu264_enc_stage_d3d11_resource(
+    void *enc,
+    void *d3d11_resource,
+    int pix_fmt
+);
+
+/**
+ * Zero-copy stage from a Windows DXGI shared KMT/NT texture handle (NV12) into encoder VRAM
+ * (Windows D3D11 interop; returns -1 on unsupported platforms/drivers).
+ */
+CU264_API int cu264_enc_stage_d3d11_handle(
+    void *enc,
+    uint64_t handle_val,
+    int is_nt_handle,
+    int pix_fmt
 );
 
 /** Destroy an encoder context and release CUDA device/host memory. */

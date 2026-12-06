@@ -174,6 +174,77 @@ int cu264_load_cuda(void) {
         (pfn_cuOccupancyMaxActiveBlocksPerMultiprocessor)cu264_cuda_sym(
             so, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
 
+    g_cu264_cu.cuCtxPushCurrent_v2 = (pfn_cuCtxPushCurrent)cu264_cuda_sym(so, "cuCtxPushCurrent_v2");
+    if (!g_cu264_cu.cuCtxPushCurrent_v2) {
+        g_cu264_cu.cuCtxPushCurrent_v2 = (pfn_cuCtxPushCurrent)cu264_cuda_sym(so, "cuCtxPushCurrent");
+    }
+    g_cu264_cu.cuCtxPopCurrent_v2 = (pfn_cuCtxPopCurrent)cu264_cuda_sym(so, "cuCtxPopCurrent_v2");
+    if (!g_cu264_cu.cuCtxPopCurrent_v2) {
+        g_cu264_cu.cuCtxPopCurrent_v2 = (pfn_cuCtxPopCurrent)cu264_cuda_sym(so, "cuCtxPopCurrent");
+    }
+    g_cu264_cu.cuGLGetDevices_v2 = (pfn_cuGLGetDevices)cu264_cuda_sym(so, "cuGLGetDevices_v2");
+    if (!g_cu264_cu.cuGLGetDevices_v2) {
+        g_cu264_cu.cuGLGetDevices_v2 = (pfn_cuGLGetDevices)cu264_cuda_sym(so, "cuGLGetDevices");
+    }
+    g_cu264_cu.cuGraphicsGLRegisterImage =
+        (pfn_cuGraphicsGLRegisterImage)cu264_cuda_sym(so, "cuGraphicsGLRegisterImage");
+    g_cu264_cu.cuGraphicsGLRegisterBuffer =
+        (pfn_cuGraphicsGLRegisterBuffer)cu264_cuda_sym(so, "cuGraphicsGLRegisterBuffer");
+    g_cu264_cu.cuGraphicsUnregisterResource =
+        (pfn_cuGraphicsUnregisterResource)cu264_cuda_sym(so, "cuGraphicsUnregisterResource");
+    g_cu264_cu.cuGraphicsMapResources =
+        (pfn_cuGraphicsMapResources)cu264_cuda_sym(so, "cuGraphicsMapResources");
+    g_cu264_cu.cuGraphicsUnmapResources =
+        (pfn_cuGraphicsUnmapResources)cu264_cuda_sym(so, "cuGraphicsUnmapResources");
+    g_cu264_cu.cuGraphicsSubResourceGetMappedArray =
+        (pfn_cuGraphicsSubResourceGetMappedArray)cu264_cuda_sym(so, "cuGraphicsSubResourceGetMappedArray");
+    g_cu264_cu.cuGraphicsResourceGetMappedPointer_v2 =
+        (pfn_cuGraphicsResourceGetMappedPointer)cu264_cuda_sym(so, "cuGraphicsResourceGetMappedPointer_v2");
+    g_cu264_cu.cuMemcpy2DAsync_v2 =
+        (pfn_cuMemcpy2DAsync)cu264_cuda_sym(so, "cuMemcpy2DAsync_v2");
+    g_cu264_cu.has_gl_interop = (
+        g_cu264_cu.cuGraphicsGLRegisterImage &&
+        g_cu264_cu.cuGraphicsGLRegisterBuffer &&
+        g_cu264_cu.cuGraphicsUnregisterResource &&
+        g_cu264_cu.cuGraphicsMapResources &&
+        g_cu264_cu.cuGraphicsUnmapResources &&
+        g_cu264_cu.cuGraphicsSubResourceGetMappedArray &&
+        g_cu264_cu.cuGraphicsResourceGetMappedPointer_v2 &&
+        g_cu264_cu.cuMemcpy2DAsync_v2
+    ) ? 1 : 0;
+
+    g_cu264_cu.cuImportExternalMemory =
+        (pfn_cuImportExternalMemory)cu264_cuda_sym(so, "cuImportExternalMemory");
+    g_cu264_cu.cuDestroyExternalMemory =
+        (pfn_cuDestroyExternalMemory)cu264_cuda_sym(so, "cuDestroyExternalMemory");
+    g_cu264_cu.cuExternalMemoryGetMappedBuffer =
+        (pfn_cuExternalMemoryGetMappedBuffer)cu264_cuda_sym(so, "cuExternalMemoryGetMappedBuffer");
+    g_cu264_cu.cuExternalMemoryGetMappedMipmappedArray =
+        (pfn_cuExternalMemoryGetMappedMipmappedArray)cu264_cuda_sym(so, "cuExternalMemoryGetMappedMipmappedArray");
+    g_cu264_cu.cuMipmappedArrayGetLevel =
+        (pfn_cuMipmappedArrayGetLevel)cu264_cuda_sym(so, "cuMipmappedArrayGetLevel");
+    g_cu264_cu.cuMipmappedArrayDestroy =
+        (pfn_cuMipmappedArrayDestroy)cu264_cuda_sym(so, "cuMipmappedArrayDestroy");
+    g_cu264_cu.cuArrayGetPlane =
+        (pfn_cuArrayGetPlane)cu264_cuda_sym(so, "cuArrayGetPlane");
+    g_cu264_cu.cuDeviceGetLuid =
+        (pfn_cuDeviceGetLuid)cu264_cuda_sym(so, "cuDeviceGetLuid");
+    g_cu264_cu.cuGraphicsD3D11RegisterResource =
+        (pfn_cuGraphicsD3D11RegisterResource)cu264_cuda_sym(so, "cuGraphicsD3D11RegisterResource");
+    g_cu264_cu.has_ext_mem = (
+        g_cu264_cu.cuImportExternalMemory &&
+        g_cu264_cu.cuDestroyExternalMemory &&
+        g_cu264_cu.cuExternalMemoryGetMappedBuffer
+    ) ? 1 : 0;
+    g_cu264_cu.has_ext_mipmap = (
+        g_cu264_cu.has_ext_mem &&
+        g_cu264_cu.cuExternalMemoryGetMappedMipmappedArray &&
+        g_cu264_cu.cuMipmappedArrayGetLevel &&
+        g_cu264_cu.cuMipmappedArrayDestroy &&
+        g_cu264_cu.cuArrayGetPlane &&
+        g_cu264_cu.cuMemcpy2DAsync_v2
+    ) ? 1 : 0;
+
     if (g_cu264_cu.cuInit(0) != 0) {
         cu264_cuda_close(so);
         memset(&g_cu264_cu, 0, sizeof(g_cu264_cu));
@@ -300,6 +371,7 @@ int cu264_probe_device(int device_id, char *device_name, int max_len) {
         "k_deblock_enc_persistent",
         "k_enc_stage_yuv",
         "k_enc_stage_rgb32",
+        "k_enc_pad_nv12",
         "k_dec_inter_mb",
         "k_dec_intra_diag",
         "k_dec_intra_persistent",

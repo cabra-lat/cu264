@@ -5141,3 +5141,51 @@ extern "C" __global__ void k_enc_stage_rgb32(
     duv[0] = (uint8_t)clampi(((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128, 0, 255);
     duv[1] = (uint8_t)clampi(((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128, 0, 255);
 }
+
+/* Replicate edge texels in-place when active dimensions < coded (MB-aligned) dimensions */
+extern "C" __global__ void k_enc_pad_nv12(
+    uint8_t * __restrict__ dst_y,
+    uint8_t * __restrict__ dst_uv,
+    int orig_w, int orig_h, int coded_w, int coded_h
+) {
+    int cx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    int cy = (int)blockIdx.y * (int)blockDim.y + (int)threadIdx.y;
+    int cw = coded_w >> 1;
+    int ch = coded_h >> 1;
+    if (cx >= cw || cy >= ch) return;
+
+    int x0 = cx * 2;
+    int y0 = cy * 2;
+    int ow_c = (orig_w + 1) >> 1;
+    int oh_c = (orig_h + 1) >> 1;
+
+    if (x0 + 1 < orig_w && y0 + 1 < orig_h && cx < ow_c && cy < oh_c)
+        return;
+
+    int sx0 = (x0 < orig_w) ? x0 : (orig_w - 1);
+    int sx1 = (x0 + 1 < orig_w) ? (x0 + 1) : (orig_w - 1);
+    int sy0 = (y0 < orig_h) ? y0 : (orig_h - 1);
+    int sy1 = (y0 + 1 < orig_h) ? (y0 + 1) : (orig_h - 1);
+
+    if (y0 >= orig_h || x0 + 1 >= orig_w) {
+        if (x0 >= orig_w || y0 >= orig_h)
+            dst_y[(size_t)y0 * coded_w + x0] = dst_y[(size_t)sy0 * coded_w + sx0];
+        if (x0 + 1 >= orig_w || y0 >= orig_h)
+            dst_y[(size_t)y0 * coded_w + x0 + 1] = dst_y[(size_t)sy0 * coded_w + sx1];
+    }
+    if (y0 + 1 >= orig_h || x0 + 1 >= orig_w) {
+        if (x0 >= orig_w || y0 + 1 >= orig_h)
+            dst_y[(size_t)(y0 + 1) * coded_w + x0] = dst_y[(size_t)sy1 * coded_w + sx0];
+        if (x0 + 1 >= orig_w || y0 + 1 >= orig_h)
+            dst_y[(size_t)(y0 + 1) * coded_w + x0 + 1] = dst_y[(size_t)sy1 * coded_w + sx1];
+    }
+
+    if (cx >= ow_c || cy >= oh_c) {
+        int ux = (cx < ow_c) ? cx : (ow_c - 1);
+        int uy = (cy < oh_c) ? cy : (oh_c - 1);
+        const uint8_t *suv = dst_uv + ((size_t)uy * cw + ux) * 2;
+        uint8_t *duv = dst_uv + ((size_t)cy * cw + cx) * 2;
+        duv[0] = suv[0];
+        duv[1] = suv[1];
+    }
+}

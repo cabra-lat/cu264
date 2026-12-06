@@ -14,7 +14,63 @@
 #include <gst/video/gstvideoencoder.h>
 #include <gst/video/gstvideodecoder.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
 #include "cu264.h"
+
+GST_DEBUG_CATEGORY_STATIC(gst_cu264_debug);
+#define GST_CAT_DEFAULT gst_cu264_debug
+
+#ifndef CU264_GST_MAP_GL
+#define CU264_GST_MAP_GL ((GstMapFlags)(GST_MAP_FLAG_LAST << 1))
+#endif
+
+typedef void (*Cu264GstGLThreadFunc)(gpointer gl_ctx, gpointer data);
+typedef void (*Cu264PfnGstGLContextThreadAdd)(gpointer gl_ctx, Cu264GstGLThreadFunc func, gpointer data);
+typedef gint (*Cu264PfnGstDmabufGetFd)(GstMemory *mem);
+
+static Cu264PfnGstGLContextThreadAdd load_gst_gl_thread_add(void) {
+    static gsize once = 0;
+    static Cu264PfnGstGLContextThreadAdd fn = NULL;
+    if (g_once_init_enter(&once)) {
+#ifdef _WIN32
+        HMODULE m = GetModuleHandleA("gstgl-1.0-0.dll");
+        if (!m) m = LoadLibraryA("gstgl-1.0-0.dll");
+        if (m) fn = (Cu264PfnGstGLContextThreadAdd)(void *)GetProcAddress(m, "gst_gl_context_thread_add");
+#else
+        void *h = dlopen("libgstgl-1.0.so.0", RTLD_LAZY | RTLD_GLOBAL);
+        if (!h) h = dlopen("libgstgl-1.0.so", RTLD_LAZY | RTLD_GLOBAL);
+        if (!h) h = dlopen(NULL, RTLD_LAZY);
+        if (h) fn = (Cu264PfnGstGLContextThreadAdd)dlsym(h, "gst_gl_context_thread_add");
+#endif
+        g_once_init_leave(&once, 1);
+    }
+    return fn;
+}
+
+static Cu264PfnGstDmabufGetFd load_gst_dmabuf_get_fd(void) {
+#ifdef _WIN32
+    return NULL;
+#else
+    static gsize once = 0;
+    static Cu264PfnGstDmabufGetFd fn = NULL;
+    if (g_once_init_enter(&once)) {
+        void *h = dlopen("libgstallocators-1.0.so.0", RTLD_LAZY | RTLD_GLOBAL);
+        if (!h) h = dlopen("libgstallocators-1.0.so", RTLD_LAZY | RTLD_GLOBAL);
+        if (!h) h = dlopen(NULL, RTLD_LAZY);
+        if (h) fn = (Cu264PfnGstDmabufGetFd)dlsym(h, "gst_dmabuf_memory_get_fd");
+        g_once_init_leave(&once, 1);
+    }
+    return fn;
+#endif
+}
 
 /* ─────────────────────────────── cu264enc ─────────────────────────────── */
 
@@ -22,6 +78,15 @@ typedef struct _GstCu264Enc {
     GstVideoEncoder parent;
     void *enc;
     GstVideoCodecState *input_state;
+    gpointer gl_ctx;
+    int gl_target;
+    gboolean caps_is_gl;
+    gboolean gl_probed;
+    gboolean gl_unsupported;
+    gboolean dmabuf_unsupported;
+    uint8_t *host_stage_y;
+    uint8_t *host_stage_uv;
+    gsize host_stage_cap;
 
     guint bitrate_kbps;
     gchar *preset;
@@ -56,7 +121,14 @@ static GstStaticPadTemplate enc_sink_template = GST_STATIC_PAD_TEMPLATE(
     "sink",
     GST_PAD_SINK,
     GST_PAD_ALWAYS,
-    GST_STATIC_CAPS(GST_VIDEO_CAPS_MAKE("{ NV12, I420 }"))
+    GST_STATIC_CAPS(
+        "video/x-raw(memory:GLMemory), "
+        "format = (string) { NV12, I420, RGBA, BGRA }, "
+        "texture-target = (string) { 2D, rectangle }; "
+        "video/x-raw(memory:DMABuf), "
+        "format = (string) { NV12, I420, RGBA, BGRA }; "
+        GST_VIDEO_CAPS_MAKE("{ NV12, I420, RGBA, BGRA }")
+    )
 );
 
 static GstStaticPadTemplate enc_src_template = GST_STATIC_PAD_TEMPLATE(
@@ -80,10 +152,19 @@ static void gst_cu264_enc_finalize(GObject *obj) {
         cu264_enc_destroy(self->enc);
         self->enc = NULL;
     }
+    if (self->gl_ctx) {
+        g_object_unref(self->gl_ctx);
+        self->gl_ctx = NULL;
+    }
     if (self->input_state) {
         gst_video_codec_state_unref(self->input_state);
         self->input_state = NULL;
     }
+    g_free(self->host_stage_y);
+    self->host_stage_y = NULL;
+    g_free(self->host_stage_uv);
+    self->host_stage_uv = NULL;
+    self->host_stage_cap = 0;
     g_free(self->preset);
     self->preset = NULL;
     g_free(self->profile);
@@ -147,16 +228,63 @@ static void gst_cu264_enc_get_property(GObject *obj, guint prop_id, GValue *val,
     }
 }
 
+static int gst_fmt_to_cu264(GstVideoFormat fmt) {
+    switch (fmt) {
+    case GST_VIDEO_FORMAT_NV12: return CU264_FMT_NV12;
+    case GST_VIDEO_FORMAT_I420: return CU264_FMT_YUV420P;
+    case GST_VIDEO_FORMAT_RGBA: return CU264_FMT_RGBA;
+    case GST_VIDEO_FORMAT_BGRA: return CU264_FMT_BGRA;
+    default: return -1;
+    }
+}
+
+static gboolean extract_gl_ctx_from_gst_context(GstContext *ctx, gpointer *out_gl_ctx) {
+    if (!ctx || !gst_context_has_context_type(ctx, "gst.gl.local_context")) return FALSE;
+    const GstStructure *st = gst_context_get_structure(ctx);
+    const GValue *val = st ? gst_structure_get_value(st, "context") : NULL;
+    if (!val || !G_VALUE_HOLDS_OBJECT(val)) return FALSE;
+    GObject *obj = g_value_get_object(val);
+    if (!obj) return FALSE;
+    if (*out_gl_ctx) g_object_unref(*out_gl_ctx);
+    *out_gl_ctx = g_object_ref(obj);
+    return TRUE;
+}
+
+static void gst_cu264_enc_set_context(GstElement *element, GstContext *context) {
+    GstCu264Enc *self = (GstCu264Enc *)element;
+    (void)extract_gl_ctx_from_gst_context(context, &self->gl_ctx);
+    GST_ELEMENT_CLASS(gst_cu264_enc_parent_class)->set_context(element, context);
+}
+
+static void gst_cu264_enc_ensure_gl_ctx(GstCu264Enc *self) {
+    if (self->gl_ctx) return;
+    GstQuery *q = gst_query_new_context("gst.gl.local_context");
+    if (gst_pad_peer_query(GST_VIDEO_ENCODER_SINK_PAD(self), q)) {
+        GstContext *ctx = NULL;
+        gst_query_parse_context(q, &ctx);
+        if (ctx) (void)extract_gl_ctx_from_gst_context(ctx, &self->gl_ctx);
+    }
+    gst_query_unref(q);
+}
+
 static gboolean gst_cu264_enc_stop(GstVideoEncoder *encoder) {
     GstCu264Enc *self = (GstCu264Enc *)encoder;
     if (self->enc) {
         cu264_enc_destroy(self->enc);
         self->enc = NULL;
     }
+    if (self->gl_ctx) {
+        g_object_unref(self->gl_ctx);
+        self->gl_ctx = NULL;
+    }
     if (self->input_state) {
         gst_video_codec_state_unref(self->input_state);
         self->input_state = NULL;
     }
+    self->caps_is_gl = FALSE;
+    self->gl_probed = FALSE;
+    self->gl_unsupported = FALSE;
+    self->dmabuf_unsupported = FALSE;
     return TRUE;
 }
 
@@ -170,6 +298,9 @@ static gboolean gst_cu264_enc_set_format(GstVideoEncoder *encoder, GstVideoCodec
         gst_video_codec_state_unref(self->input_state);
         self->input_state = NULL;
     }
+    self->gl_probed = FALSE;
+    self->gl_unsupported = FALSE;
+    self->dmabuf_unsupported = FALSE;
 
     gint w = GST_VIDEO_INFO_WIDTH(&state->info);
     gint h = GST_VIDEO_INFO_HEIGHT(&state->info);
@@ -177,6 +308,21 @@ static gboolean gst_cu264_enc_set_format(GstVideoEncoder *encoder, GstVideoCodec
     gint fps_d = GST_VIDEO_INFO_FPS_D(&state->info);
     gint fps = (fps_n > 0 && fps_d > 0) ? (int)((fps_n + fps_d / 2) / fps_d) : 30;
     if (fps < 1) fps = 30;
+
+    self->gl_target = CU264_GL_TARGET_2D;
+    self->caps_is_gl = FALSE;
+    if (state->caps && gst_caps_get_size(state->caps) > 0) {
+        const GstCapsFeatures *feats = gst_caps_get_features(state->caps, 0);
+        if (feats && gst_caps_features_contains(feats, "memory:GLMemory")) {
+            self->caps_is_gl = TRUE;
+            gst_cu264_enc_ensure_gl_ctx(self);
+        }
+        const GstStructure *st = gst_caps_get_structure(state->caps, 0);
+        const gchar *tgt = st ? gst_structure_get_string(st, "texture-target") : NULL;
+        if (tgt && strcmp(tgt, "rectangle") == 0) {
+            self->gl_target = CU264_GL_TARGET_RECTANGLE;
+        }
+    }
 
     Cu264EncConfig cfg;
     cu264_enc_config_default(&cfg, w, h, fps, (int)self->bitrate_kbps);
@@ -215,18 +361,179 @@ static gboolean gst_cu264_enc_set_format(GstVideoEncoder *encoder, GstVideoCodec
     return gst_video_encoder_negotiate(encoder);
 }
 
+typedef struct {
+    GstCu264Enc *self;
+    GstBuffer *buf;
+    int cu_fmt;
+    gboolean ok;
+} Cu264GstGlStageJob;
+
+static void gst_cu264_enc_gl_stage_cb(gpointer gl_ctx, gpointer data) {
+    (void)gl_ctx;
+    Cu264GstGlStageJob *job = (Cu264GstGlStageJob *)data;
+    GstCu264Enc *self = job->self;
+    job->ok = FALSE;
+
+    if (!self->gl_probed) {
+        self->gl_probed = TRUE;
+        if (!cu264_enc_gl_available(self->enc)) {
+            self->gl_unsupported = TRUE;
+            GST_WARNING_OBJECT(self, "Upstream GL context does not match CUDA GPU; falling back to host map");
+            return;
+        }
+        GST_INFO_OBJECT(self, "Zero-copy OpenGL GLMemory ingest active (fmt=%d target=0x%x)",
+                        job->cu_fmt, (unsigned)self->gl_target);
+    }
+    if (self->gl_unsupported) return;
+
+    GstVideoFrame vf;
+    if (!gst_video_frame_map(&vf, &self->input_state->info, job->buf,
+                             (GstMapFlags)(GST_MAP_READ | CU264_GST_MAP_GL))) {
+        return;
+    }
+
+    uint32_t tex_ids[3] = {0u, 0u, 0u};
+    int targets[3] = {self->gl_target, self->gl_target, self->gl_target};
+    guint n_planes = GST_VIDEO_FRAME_N_PLANES(&vf);
+    for (guint p = 0; p < n_planes && p < 3u; p++) {
+        const guint *tp = (const guint *)GST_VIDEO_FRAME_PLANE_DATA(&vf, p);
+        tex_ids[p] = tp ? (uint32_t)(*tp) : 0u;
+    }
+
+    if (cu264_enc_stage_gl_textures(self->enc, tex_ids, targets, job->cu_fmt) == 0) {
+        job->ok = TRUE;
+    }
+    gst_video_frame_unmap(&vf);
+}
+
+static gboolean gst_cu264_enc_try_gl(GstCu264Enc *self, GstBuffer *buf, int cu_fmt) {
+    if (self->gl_unsupported || gst_buffer_n_memory(buf) == 0) return FALSE;
+    GstMemory *m0 = gst_buffer_peek_memory(buf, 0);
+    if (!m0 || (!gst_memory_is_type(m0, "GLMemory") && !gst_memory_is_type(m0, "GLMemoryPBO"))) {
+        return FALSE;
+    }
+    if (!self->gl_ctx) gst_cu264_enc_ensure_gl_ctx(self);
+    Cu264PfnGstGLContextThreadAdd pfn_thread_add = load_gst_gl_thread_add();
+    if (!self->gl_ctx || !pfn_thread_add) return FALSE;
+
+    Cu264GstGlStageJob job;
+    job.self = self;
+    job.buf = buf;
+    job.cu_fmt = cu_fmt;
+    job.ok = FALSE;
+    pfn_thread_add(self->gl_ctx, gst_cu264_enc_gl_stage_cb, &job);
+    return job.ok;
+}
+
+static gboolean gst_cu264_enc_try_dmabuf(GstCu264Enc *self, GstBuffer *buf, int cu_fmt) {
+    if (self->dmabuf_unsupported || gst_buffer_n_memory(buf) == 0) return FALSE;
+    GstMemory *m0 = gst_buffer_peek_memory(buf, 0);
+    if (!m0 || !gst_memory_is_type(m0, "dmabuf")) return FALSE;
+
+    Cu264PfnGstDmabufGetFd pfn_fd = load_gst_dmabuf_get_fd();
+    if (!pfn_fd) {
+        self->dmabuf_unsupported = TRUE;
+        return FALSE;
+    }
+
+    const GstVideoInfo *vinfo = &self->input_state->info;
+    GstVideoMeta *vmeta = gst_buffer_get_video_meta(buf);
+    guint n_planes = vmeta ? vmeta->n_planes : GST_VIDEO_INFO_N_PLANES(vinfo);
+    if (n_planes == 0 || n_planes > 3u) return FALSE;
+
+    int fds[3] = {-1, -1, -1};
+    size_t offsets[3] = {0, 0, 0};
+    int strides[3] = {0, 0, 0};
+    size_t sizes[3] = {0, 0, 0};
+
+    for (guint p = 0; p < n_planes; p++) {
+        gsize plane_off = vmeta ? vmeta->offset[p] : GST_VIDEO_INFO_PLANE_OFFSET(vinfo, p);
+        strides[p] = vmeta ? (int)vmeta->stride[p] : (int)GST_VIDEO_INFO_PLANE_STRIDE(vinfo, p);
+
+        guint mem_idx = 0, mem_len = 0;
+        gsize skip = 0;
+        if (!gst_buffer_find_memory(buf, plane_off, 1, &mem_idx, &mem_len, &skip)) return FALSE;
+        GstMemory *mem = gst_buffer_peek_memory(buf, mem_idx);
+        if (!mem || !gst_memory_is_type(mem, "dmabuf")) return FALSE;
+        int fd = pfn_fd(mem);
+        if (fd < 0) return FALSE;
+        gsize mem_off = 0, mem_max = 0;
+        (void)gst_memory_get_sizes(mem, &mem_off, &mem_max);
+
+        fds[p] = fd;
+        offsets[p] = (size_t)(mem_off + skip);
+        sizes[p] = (size_t)mem_max;
+    }
+
+    if (cu264_enc_stage_dmabuf(self->enc, fds, offsets, strides, sizes, cu_fmt) == 0) {
+        return TRUE;
+    }
+    self->dmabuf_unsupported = TRUE;
+    return FALSE;
+}
+
+static inline uint8_t cu264_clamp_u8(int x) {
+    return (uint8_t)((x < 0) ? 0 : ((x > 255) ? 255 : x));
+}
+
+static int encode_host_rgb32_bt601(
+    GstCu264Enc *self,
+    const uint8_t *src, int pitch, int w, int h, int is_rgba,
+    int force_idr, const uint8_t **out_buf, Cu264EncStats *out_stats
+) {
+    int cw = w & ~1;
+    int ch = h & ~1;
+    gsize y_sz = (gsize)w * (gsize)h;
+    if (!self->host_stage_y || self->host_stage_cap < y_sz) {
+        g_free(self->host_stage_y);
+        g_free(self->host_stage_uv);
+        self->host_stage_y = (uint8_t *)g_malloc(y_sz + (gsize)w + 16u);
+        self->host_stage_uv = (uint8_t *)g_malloc((gsize)((w + 1) & ~1) * (gsize)((h + 1) >> 1) + 16u);
+        self->host_stage_cap = y_sz;
+    }
+    int uv_stride = (w + 1) & ~1;
+    int ri = is_rgba ? 0 : 2;
+    int bi = is_rgba ? 2 : 0;
+
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = src + (gsize)y * (gsize)pitch;
+        uint8_t *dy = self->host_stage_y + (gsize)y * (gsize)w;
+        for (int x = 0; x < w; x++) {
+            const uint8_t *px = row + (gsize)x * 4u;
+            dy[x] = cu264_clamp_u8(((66 * px[ri] + 129 * px[1] + 25 * px[bi] + 128) >> 8) + 16);
+        }
+    }
+    for (int cy = 0; cy < ((h + 1) >> 1); cy++) {
+        int y0 = cy * 2;
+        int y1 = (y0 + 1 < h) ? (y0 + 1) : (h - 1);
+        const uint8_t *row0 = src + (gsize)y0 * (gsize)pitch;
+        const uint8_t *row1 = src + (gsize)y1 * (gsize)pitch;
+        uint8_t *duv = self->host_stage_uv + (gsize)cy * (gsize)uv_stride;
+        for (int cx = 0; cx < ((w + 1) >> 1); cx++) {
+            int x0 = cx * 2;
+            int x1 = (x0 + 1 < w) ? (x0 + 1) : (w - 1);
+            const uint8_t *p00 = row0 + (gsize)x0 * 4u;
+            const uint8_t *p10 = row0 + (gsize)x1 * 4u;
+            const uint8_t *p01 = row1 + (gsize)x0 * 4u;
+            const uint8_t *p11 = row1 + (gsize)x1 * 4u;
+            int ra = (p00[ri] + p10[ri] + p01[ri] + p11[ri] + 2) >> 2;
+            int ga = (p00[1]  + p10[1]  + p01[1]  + p11[1]  + 2) >> 2;
+            int ba = (p00[bi] + p10[bi] + p01[bi] + p11[bi] + 2) >> 2;
+            duv[cx * 2 + 0] = cu264_clamp_u8(((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128);
+            duv[cx * 2 + 1] = cu264_clamp_u8(((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128);
+        }
+    }
+    (void)cw;
+    (void)ch;
+    return cu264_enc_encode_nv12(self->enc, self->host_stage_y, w, self->host_stage_uv, uv_stride,
+                                 force_idr, out_buf, out_stats);
+}
+
 static GstFlowReturn gst_cu264_enc_handle_frame(GstVideoEncoder *encoder, GstVideoCodecFrame *frame) {
     GstCu264Enc *self = (GstCu264Enc *)encoder;
     if (!self->enc || !self->input_state) {
         gst_video_encoder_finish_frame(encoder, frame);
         return GST_FLOW_NOT_NEGOTIATED;
-    }
-
-    GstVideoFrame vf;
-    if (!gst_video_frame_map(&vf, &self->input_state->info, frame->input_buffer, GST_MAP_READ)) {
-        GST_ERROR_OBJECT(self, "Failed to map input GstVideoFrame");
-        gst_video_encoder_finish_frame(encoder, frame);
-        return GST_FLOW_ERROR;
     }
 
     int force_idr = GST_VIDEO_CODEC_FRAME_IS_FORCE_KEYFRAME(frame) ? 1 : 0;
@@ -235,28 +542,61 @@ static GstFlowReturn gst_cu264_enc_handle_frame(GstVideoEncoder *encoder, GstVid
     int rc = -1;
 
     GstVideoFormat fmt = GST_VIDEO_INFO_FORMAT(&self->input_state->info);
-    if (fmt == GST_VIDEO_FORMAT_NV12) {
-        rc = cu264_enc_encode_nv12(
-            self->enc,
-            (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0),
-            (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0),
-            (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 1),
-            (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 1),
-            force_idr, &au, &stats
-        );
-    } else if (fmt == GST_VIDEO_FORMAT_I420) {
-        rc = cu264_enc_encode_yuv420p(
-            self->enc,
-            (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0),
-            (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0),
-            (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 1),
-            (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 1),
-            (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 2),
-            (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 2),
-            force_idr, &au, &stats
-        );
+    int cu_fmt = gst_fmt_to_cu264(fmt);
+    gboolean staged_gpu = FALSE;
+
+    if (cu_fmt >= 0 && gst_cu264_enc_try_gl(self, frame->input_buffer, cu_fmt)) {
+        staged_gpu = TRUE;
+    } else if (cu_fmt >= 0 && gst_cu264_enc_try_dmabuf(self, frame->input_buffer, cu_fmt)) {
+        staged_gpu = TRUE;
     }
-    gst_video_frame_unmap(&vf);
+
+    if (staged_gpu) {
+        Cu264DevInput dev;
+        memset(&dev, 0, sizeof(dev));
+        dev.pix_fmt = CU264_FMT_STAGED;
+        rc = cu264_enc_encode_device(self->enc, &dev, force_idr, &au, &stats);
+    } else {
+        GstVideoFrame vf;
+        if (!gst_video_frame_map(&vf, &self->input_state->info, frame->input_buffer, GST_MAP_READ)) {
+            GST_ERROR_OBJECT(self, "Failed to map input GstVideoFrame");
+            gst_video_encoder_finish_frame(encoder, frame);
+            return GST_FLOW_ERROR;
+        }
+
+        if (fmt == GST_VIDEO_FORMAT_NV12) {
+            rc = cu264_enc_encode_nv12(
+                self->enc,
+                (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0),
+                (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0),
+                (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 1),
+                (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 1),
+                force_idr, &au, &stats
+            );
+        } else if (fmt == GST_VIDEO_FORMAT_I420) {
+            rc = cu264_enc_encode_yuv420p(
+                self->enc,
+                (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0),
+                (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0),
+                (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 1),
+                (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 1),
+                (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 2),
+                (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 2),
+                force_idr, &au, &stats
+            );
+        } else if (fmt == GST_VIDEO_FORMAT_RGBA || fmt == GST_VIDEO_FORMAT_BGRA) {
+            rc = encode_host_rgb32_bt601(
+                self,
+                (const uint8_t *)GST_VIDEO_FRAME_PLANE_DATA(&vf, 0),
+                (int)GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0),
+                GST_VIDEO_FRAME_WIDTH(&vf),
+                GST_VIDEO_FRAME_HEIGHT(&vf),
+                (fmt == GST_VIDEO_FORMAT_RGBA) ? 1 : 0,
+                force_idr, &au, &stats
+            );
+        }
+        gst_video_frame_unmap(&vf);
+    }
 
     if (rc != 0 || !au || stats.bytes <= 0) {
         GST_ERROR_OBJECT(self, "cu264 encode failed rc=%d", rc);
@@ -278,6 +618,11 @@ static GstFlowReturn gst_cu264_enc_handle_frame(GstVideoEncoder *encoder, GstVid
     }
     frame->dts = frame->pts;
     return gst_video_encoder_finish_frame(encoder, frame);
+}
+
+static gboolean gst_cu264_enc_propose_allocation(GstVideoEncoder *encoder, GstQuery *query) {
+    gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, NULL);
+    return GST_VIDEO_ENCODER_CLASS(gst_cu264_enc_parent_class)->propose_allocation(encoder, query);
 }
 
 static void gst_cu264_enc_class_init(GstCu264EncClass *klass) {
@@ -324,9 +669,11 @@ static void gst_cu264_enc_class_init(GstCu264EncClass *klass) {
         "cu264 contributors"
     );
 
+    el_class->set_context = GST_DEBUG_FUNCPTR(gst_cu264_enc_set_context);
     venc_class->stop = GST_DEBUG_FUNCPTR(gst_cu264_enc_stop);
     venc_class->set_format = GST_DEBUG_FUNCPTR(gst_cu264_enc_set_format);
     venc_class->handle_frame = GST_DEBUG_FUNCPTR(gst_cu264_enc_handle_frame);
+    venc_class->propose_allocation = GST_DEBUG_FUNCPTR(gst_cu264_enc_propose_allocation);
 }
 
 static void gst_cu264_enc_init(GstCu264Enc *self) {
@@ -598,6 +945,7 @@ static void gst_cu264_dec_init(GstCu264Dec *self) {
 /* ─────────────────────────────── Plugin Init ─────────────────────────────── */
 
 static gboolean plugin_init(GstPlugin *plugin) {
+    GST_DEBUG_CATEGORY_INIT(gst_cu264_debug, "cu264", 0, "cu264 CUDA Compute H.264 plugin");
     gboolean ok = TRUE;
     ok &= gst_element_register(plugin, "cu264enc", GST_RANK_NONE, gst_cu264_enc_get_type());
     ok &= gst_element_register(plugin, "cu264dec", GST_RANK_NONE, gst_cu264_dec_get_type());

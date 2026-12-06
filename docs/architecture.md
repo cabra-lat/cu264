@@ -4,11 +4,12 @@
 
 ---
 
-## Pipeline Overview (24 CUDA Kernels)
+## Pipeline Overview (25 CUDA Kernels)
 
 ```text
-  Host NV12/YUV420p ──► [Pinned Staging] ─┐
-  GPU CUdeviceptr   ──► [Direct 0-Copy or k_enc_stage_yuv / k_enc_stage_rgb32 (NV12/I420/BGRA/RGBA)]
+  Host NV12/YUV420p ──► [Pinned Staging] ──────────────────────────────────────────┐
+  GL/D3D11/DMA-BUF  ──► [cu264_enc_stage_* + k_enc_pad_nv12 / k_enc_stage_*] ─────┼─►┐
+  GPU CUdeviceptr   ──► [Direct 0-Copy or k_enc_stage_yuv / k_enc_stage_rgb32] ────┘  │
                                           ▼
                                CUDA Compute (sm_50 PTX via Persistent Wavefronts + CUDA Graph, Primary Context)
                                ├── k_pframe_me               (Coarse+Fine, Qpel SATD, P_16x8/8x16, Temporal PMV, P-Intra)
@@ -19,6 +20,7 @@
                                ├── k_iframe_high_persistent  (Constrained High filtered I_8x8 + I_4x4 + I_16x16)
                                ├── k_iframe_high_fast_persistent (Fast Constrained High I_8x8 + I_16x16)
                                ├── k_p_intra_high_persistent (Constrained High P-intra I_8x8 + I_4x4 + I_16x16)
+                               ├── k_enc_stage_yuv / rgb32 / k_enc_pad_nv12 (Device/GL/PBO/DMABUF/D3D11 staging & edge padding)
                                ├── k_aq_resolve              (Effective MB QP propagation for deblocking)
                                └── k_deblock_enc_persistent  (Persistent 32T/MB ITU-T Sec. 8.7 filter; *_diag fallbacks kept)
                                       │

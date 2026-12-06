@@ -34,11 +34,22 @@ gst-launch-1.0 videotestsrc num-buffers=120 ! \
   cu264enc preset=superfast bitrate=4500 ! \
   h264parse ! mp4mux ! filesink location=out.mp4
 
+# Zero-copy GPU GL pipeline (uploads once or keeps upstream GL textures on GPU — no gldownload!):
+gst-launch-1.0 videotestsrc num-buffers=60 ! glupload ! glcolorconvert ! \
+  "video/x-raw(memory:GLMemory),format=NV12,width=1280,height=720,framerate=60/1" ! \
+  cu264enc preset=superfast profile=high bitrate=6000 ! \
+  h264parse ! mp4mux ! filesink location=out_gl.mp4
+
 # Live GPU encode -> decode loopback pipeline:
 gst-launch-1.0 videotestsrc num-buffers=60 ! \
   video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! \
   cu264enc preset=medium ! cu264dec ! autovideosink
 ```
+
+### Zero-Copy Capabilities (`cu264enc`)
+- **`video/x-raw(memory:GLMemory)` (`NV12`, `I420`, `RGBA`, `BGRA`; `2D` & `rectangle`):** Negotiates upstream `GstGLContext` (`gst.gl.local_context`), dispatches onto the GL thread via dynamically resolved `gst_gl_context_thread_add`, and copies/converts textures directly in VRAM with `cu264_enc_stage_gl_textures` before asynchronous `CU264_FMT_STAGED` encoding off the GL thread.
+- **`video/x-raw(memory:DMABuf)` (`NV12`, `I420`, `RGBA`, `BGRA`):** Attempts external-memory FD import (`cu264_enc_stage_dmabuf` with `dup()`-safe ownership).
+- **Automatic Fallback:** If the upstream GL context belongs to a non-NVIDIA GPU (e.g. Mesa / Intel iGPU) or DMA-BUF import is unsupported by the kernel exporter, `cu264enc` transparently falls back to `gst_video_frame_map(GST_MAP_READ)` (including BT.601 studio conversion for `RGBA`/`BGRA`).
 
 ### `cu264enc` Properties
 - `bitrate` (`guint`, kbps, default `4500`, live-updatable during playback)
@@ -79,7 +90,11 @@ cmake --build build-obs --config Release
 - **Windows:**
   Copy the standalone `plugins\obs-cu264.dll` from the release ZIP straight into `%APPDATA%\obs-studio\plugins\obs-cu264\bin\64bit\` (or `C:\Program Files\obs-studio\obs-plugins\64bit\`). No extra `cu264.dll` copy is needed alongside it.
 
-Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu264 H.264 (CUDA Compute)`** (supports **NV12** and **I420**, profiles `baseline` / `main` / `high` (Constrained High `8×8` + CABAC), presets `ultrafast..slow`, keyframe interval, GPU selection, and live bitrate updates via `OBS_ENCODER_CAP_DYN_BITRATE`).
+Then select **Settings -> Output -> Streaming/Recording -> Video Encoder -> `cu264 H.264 (CUDA Compute)`**:
+- **Zero-Copy Texture Ingest (`OBS_ENCODER_CAP_PASS_TEXTURE` + `encode_texture2`):**
+  - **Linux OpenGL (`GS_DEVICE_OPENGL`):** Verifies CUDA-GL interoperability via `cu264_enc_gl_available`, extracts NV12 `GL_R8`/`GL_RG8` texture IDs inside `obs_enter_graphics()`, stages on-GPU via `cu264_enc_stage_gl_textures`, and encodes asynchronously off the graphics lock.
+  - **Windows D3D11 (`GS_DEVICE_DIRECT3D_11`):** Dynamically loads `DXGI.dll` / `D3D11.dll`, matches the CUDA GPU LUID (`cu264_enc_device_luid`), locks `IDXGIKeyedMutex` around `cu264_enc_stage_d3d11_resource` (with `cu264_enc_stage_d3d11_handle` KMT fallback), and encodes off-mutex (`CU264_FMT_STAGED`).
+  - **Automatic Software-Staging Fallback (`cu264_h264_soft`):** If CPU scaling is enabled, NV12 GPU textures are inactive, or the compositor GL/D3D11 device does not match the selected CUDA GPU, `cu264_h264` transparently reroutes via `obs_encoder_create_rerouted(encoder, "cu264_h264_soft")` (`OBS_ENCODER_CAP_INTERNAL`) supporting both `NV12` and `I420` frames, profiles `baseline` / `main` / `high`, presets `ultrafast..slow`, keyframe interval, and live bitrate updates (`OBS_ENCODER_CAP_DYN_BITRATE`).
 
 ### Testing the OBS Plugin
 - **Real `libobs` registration/properties/defaults (non-mocked, used in CI on Linux & Windows):**

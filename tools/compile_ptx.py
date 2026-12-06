@@ -127,6 +127,7 @@ REQUIRED_KERNELS = (
     b"k_deblock_enc_persistent",
     b"k_enc_stage_yuv",
     b"k_enc_stage_rgb32",
+    b"k_enc_pad_nv12",
     b"k_dec_inter_mb",
     b"k_dec_intra_diag",
     b"k_dec_intra_persistent",

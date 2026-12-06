@@ -10,7 +10,7 @@
 
 - **60+ FPS H.264 without NVENC:** On a GeForce 940MX (`384` cores), `superfast` reaches **140–182 FPS @ 720p60** and **76–92 FPS @ 1080p**, with OBS Studio `720p60` recording at **`7.2 ms` median frame time** (`0` dropped encoder frames).
 - **Zero Dependencies:** Single embedded PTX module (`src/cu264_ptx.h`); loads `libcuda.so.1` (Linux/WSL2) or `System32\nvcuda.dll` (Windows) dynamically at runtime.
-- **Drop-In Single-File Plugins:** Standalone `obs-cu264` (OBS Studio `30+`) and `gstcu264` (GStreamer) binaries on **both Linux and Windows**—just copy one `.so` or `.dll`.
+- **Drop-In Single-File Plugins with Zero-Copy Texture Ingest:** Standalone `obs-cu264` (OBS Studio `30+`, `OBS_ENCODER_CAP_PASS_TEXTURE` OpenGL / Windows D3D11 texture ingest + `cu264_h264_soft` fallback) and `gstcu264` (GStreamer `memory:GLMemory` / `memory:DMABuf` zero-copy + host fallback) binaries on **both Linux and Windows**—just copy one `.so` or `.dll`.
 - **Zero-Copy Python & C11 APIs:** `pip` wheels with NumPy host arrays, PyTorch `__dlpack__`, CuPy `__cuda_array_interface__`, plus a single-header C11 library ([`include/cu264.h`](include/cu264.h)) supporting GPU `NV12`, `YUV420P`, `BGRA`, and `RGBA`.
 
 ---
@@ -66,4 +66,4 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Releas
 | [**C API & Zero-Copy Reference**](docs/c-api-and-zero-copy.md) | [`include/cu264.h`](include/cu264.h), `Cu264DevInput` / `Cu264DecDevFrame`, CMake/MSVC/pkg-config |
 | [**Architecture & Conformance**](docs/architecture.md) | 24 `sm_50` CUDA kernels, persistent enc/dec wavefront scheduling, overlapped CAVLC/CABAC, test suite |
 
-See [`ROADMAP.md`](ROADMAP.md) for H.264 profile status (Baseline/Main/Constrained High encode + Baseline/Main/High I/P/B persistent-wavefront decode shipped; zero-copy plugin texture ingest next), [`CONTRIBUTING.md`](CONTRIBUTING.md) to contribute, and [`LICENSE`](LICENSE) (**GPL-2.0-or-later**).
+See [`ROADMAP.md`](ROADMAP.md) for H.264 profile & plugin capabilities (Baseline/Main/Constrained High encode, Baseline/Main/High I/P/B persistent-wavefront decode, and zero-copy OBS/GStreamer texture ingest), [`CONTRIBUTING.md`](CONTRIBUTING.md) to contribute, and [`LICENSE`](LICENSE) (**GPL-2.0-or-later**).
