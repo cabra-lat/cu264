@@ -26,6 +26,8 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#else
+#include <dlfcn.h>
 #endif
 
 #include "cu264.h"
@@ -254,13 +256,39 @@ static int obs_cu264_d3d11_get_tex(
 }
 #endif
 
+static bool cu264_obs_nv12_tex_active(const obs_encoder_t *encoder) {
+    typedef bool (*Cu264ObsTexActiveFn)(const obs_encoder_t *, enum video_format);
+    static Cu264ObsTexActiveFn fn = NULL;
+    static int probed = 0;
+    if (!probed) {
+        probed = 1;
+#ifdef _WIN32
+        HMODULE mod = GetModuleHandleA("obs.dll");
+        if (mod) fn = (Cu264ObsTexActiveFn)(void *)GetProcAddress(mod, "obs_encoder_video_tex_active");
+#else
+        void *h = dlopen(NULL, RTLD_LAZY);
+        if (h) fn = (Cu264ObsTexActiveFn)dlsym(h, "obs_encoder_video_tex_active");
+#ifdef RTLD_NOLOAD
+        if (!fn) {
+            void *lobs = dlopen("libobs.so.0", RTLD_LAZY | RTLD_NOLOAD);
+            if (lobs) fn = (Cu264ObsTexActiveFn)dlsym(lobs, "obs_encoder_video_tex_active");
+        }
+#endif
+#endif
+    }
+    if (fn) return fn(encoder, VIDEO_FORMAT_NV12);
+    video_t *video = obs_encoder_video(encoder);
+    const struct video_output_info *voi = video ? video_output_get_info(video) : NULL;
+    return voi && voi->format == VIDEO_FORMAT_NV12;
+}
+
 static void *obs_cu264_create_base(obs_data_t *settings, obs_encoder_t *encoder, bool allow_texture) {
     if (allow_texture) {
         if (obs_encoder_scaling_enabled(encoder) && !obs_encoder_gpu_scaling_enabled(encoder)) {
             blog(LOG_INFO, "[cu264] CPU scaling enabled, falling back to software-staging encoder");
             return obs_encoder_create_rerouted(encoder, "cu264_h264_soft");
         }
-        if (!obs_encoder_video_tex_active(encoder, VIDEO_FORMAT_NV12)) {
+        if (!cu264_obs_nv12_tex_active(encoder)) {
             blog(LOG_INFO, "[cu264] NV12 GPU texture output inactive, falling back to software-staging encoder");
             return obs_encoder_create_rerouted(encoder, "cu264_h264_soft");
         }
