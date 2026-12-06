@@ -2,34 +2,57 @@ name: Release cu264 Artifacts
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.3)"
+        description: "Release tag (e.g. v0.3.0 or rolling)"
         required: true
-        default: "v0.2.3"
+        default: "rolling"
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-linux:
+  prepare:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      is_rolling: ${{ steps.meta.outputs.is_rolling }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Determine release tag
+      - name: Determine release target
         id: meta
         run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
           if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+            TAG="${{ github.event.inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="rolling"
           fi
+          if [ "$TAG" = "rolling" ]; then
+            IS_ROLLING="true"
+          else
+            IS_ROLLING="false"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_rolling=$IS_ROLLING" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Install plugin SDKs & Python packaging tools
         run: |
@@ -42,7 +65,7 @@ jobs:
 
       - name: Build Linux binaries, plugins, and release tarball
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
           make -j$(nproc)
           make -C plugins/gstreamer
           make -C plugins/obs OBS_INC=/usr/include/obs
@@ -85,6 +108,7 @@ jobs:
           path: dist-release/*
 
   build-windows:
+    needs: prepare
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,7 +122,7 @@ jobs:
       - name: Build Windows MSVC release binaries & archive
         shell: pwsh
         run: |
-          $tag = if ("${{ github.event.inputs.tag }}") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $tag = "${{ needs.prepare.outputs.tag }}"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release --parallel
           cmake --install build --config Release --prefix stage
@@ -138,9 +162,12 @@ jobs:
           path: dist-release/*
 
   publish:
-    needs: [ build-linux, build-windows ]
+    needs: [ prepare, build-linux, build-windows ]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        if: needs.prepare.outputs.is_rolling == 'true'
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -152,9 +179,41 @@ jobs:
           (cd release-files && sha256sum * > SHA256SUMS.txt)
           ls -la release-files
 
-      - name: Publish GitHub Release
+      - name: Update rolling tag & clear stale rolling assets
+        if: needs.prepare.outputs.is_rolling == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG" "${{ github.sha }}"
+          git push -f origin "refs/tags/$TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            for asset in $(gh release view "$TAG" --json assets -q '.assets[].name'); do
+              gh release delete-asset "$TAG" "$asset" -y
+            done
+          fi
+
+      - name: Publish Stable GitHub Release
+        if: needs.prepare.outputs.is_rolling != 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.build-linux.outputs.tag }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          make_latest: true
           generate_release_notes: true
+          files: release-files/*
+
+      - name: Publish Rolling Pre-Release
+        if: needs.prepare.outputs.is_rolling == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "Rolling (${{ needs.prepare.outputs.short_sha }})"
+          prerelease: true
+          make_latest: false
+          body: |
+            Automated rolling snapshot from `main` @ `${{ github.sha }}`.
+
+            For stable releases, see the **Latest** versioned release (`v*`).
           files: release-files/*

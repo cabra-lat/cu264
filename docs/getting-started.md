@@ -6,7 +6,7 @@
 
 ## Option 1: Download Prebuilt GitHub Releases
 
-Download archives from the **GitHub Releases** page (verified with `SHA256SUMS.txt`):
+Download archives from the **GitHub Releases** page (verified with `SHA256SUMS.txt` — tagged stable releases such as `v0.3.0`, or the `rolling` pre-release channel synced on `main`):
 
 ### Linux (`x86_64`)
 - Archive: `cu264-<tag>-linux-x86_64.tar.gz`
@@ -14,8 +14,8 @@ Download archives from the **GitHub Releases** page (verified with `SHA256SUMS.t
     - `plugins/obs-cu264.so` — copy this single `.so` into `~/.config/obs-studio/plugins/obs-cu264/bin/64bit/` (no `libcu264.so` copy or `LD_LIBRARY_PATH` needed).
     - `plugins/libgstcu264.so` — copy this single `.so` into `~/.local/share/gstreamer-1.0/plugins/` (auto-detected by `gst-launch-1.0` without setting `GST_PLUGIN_PATH`).
 ```bash
-tar -xzf cu264-v0.2.3-linux-x86_64.tar.gz
-cd cu264-v0.2.3-linux-x86_64
+tar -xzf cu264-v0.3.0-linux-x86_64.tar.gz
+cd cu264-v0.3.0-linux-x86_64
 ./bin/cu264 probe
 
 # Optional single-file user plugin install (no sudo / no extra libs required):

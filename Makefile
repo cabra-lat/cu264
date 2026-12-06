@@ -3,7 +3,7 @@ AR      ?= ar
 CFLAGS  ?= -O3 -Wall -Wextra -Iinclude
 PYTHON  ?= python3
 
-VERSION   = 0.2.3
+VERSION   = 0.3.0
 SOVERSION = 0
 PREFIX   ?= /usr/local
 BINDIR   ?= $(PREFIX)/bin

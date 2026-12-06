@@ -17,7 +17,7 @@
 #include <stdint.h>
 
 #ifndef CU264_VERSION
-#define CU264_VERSION "0.2.3"
+#define CU264_VERSION "0.3.0"
 #endif
 
 #ifndef CU264_API
